@@ -14,13 +14,13 @@
 //! Entries name exact files relative to the package, so each file carries its
 //! own reason and size in the coverage summary, and a renamed or deleted file
 //! fails the task instead of leaving a stale entry behind.
-use bake::{Context, Error, Result};
+use bake::{Error, Result};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
 use crate::coverage::resolve_source_path;
-use crate::metadata::{read_metadata, required_string};
+use crate::metadata::required_string;
 
 const ENTRY_KEYS: [&str; 2] = ["path", "reason"];
 
@@ -34,11 +34,8 @@ pub(crate) struct Exclusion {
     pub reason: String,
 }
 
-pub(crate) fn read(context: &Context) -> Result<Vec<Exclusion>> {
-    parse(&read_metadata(context)?)
-}
-
-fn parse(metadata: &Value) -> Result<Vec<Exclusion>> {
+/// Reads coverage exclusions from the workspace's Cargo metadata.
+pub(crate) fn parse(metadata: &Value) -> Result<Vec<Exclusion>> {
     let workspace_root = metadata
         .get("workspace_root")
         .and_then(Value::as_str)

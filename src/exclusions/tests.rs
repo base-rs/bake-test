@@ -1,7 +1,8 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use super::{Exclusion, parse, read};
+use super::{Exclusion, parse};
+use crate::metadata::read_metadata;
 use crate::test_support::{Environment, TemporaryDirectory};
 use bake::Registry;
 use serde_json::{Value, json};
@@ -371,13 +372,14 @@ fn reads_exclusions_through_cargo_metadata() {
     environment.set("BAKE_TEST_METADATA_EXIT", "0");
 
     let context = Registry::new().context(root);
-    let exclusions = read(&context).expect("read exclusions through Cargo");
+    let metadata = read_metadata(&context).expect("read metadata through Cargo");
+    let exclusions = parse(&metadata).expect("read exclusions from Cargo metadata");
     assert_eq!(exclusions.len(), 1);
     assert_eq!(exclusions[0].display, "src/xr.rs");
 
     environment.set("BAKE_TEST_METADATA_EXIT", "3");
     assert!(
-        read(&context)
+        read_metadata(&context)
             .expect_err("Cargo metadata failure")
             .to_string()
             .contains("cargo metadata failed")

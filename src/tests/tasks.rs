@@ -107,6 +107,16 @@ fn workspace_metadata(
     })
 }
 
+/// A workspace package with a library target, so the coverage task runs documentation tests.
+fn library_package(root: &Path) -> JsonValue {
+    json!({
+        "id": "library",
+        "name": "library",
+        "manifest_path": root.join("Cargo.toml"),
+        "targets": [{"kind": ["lib"]}],
+    })
+}
+
 fn local_package(root: &Path) -> (Package, JsonValue) {
     let manifest_path = root.join("local/Cargo.toml");
     fs::create_dir_all(manifest_path.parent().unwrap()).expect("create local package directory");
@@ -228,7 +238,11 @@ fn runs_coverage_with_package_feature_and_target_options() {
     let log = prepare_cargo(
         &environment,
         temporary_directory.path(),
-        &workspace_metadata(temporary_directory.path(), vec![], vec![]),
+        &workspace_metadata(
+            temporary_directory.path(),
+            vec![],
+            vec![library_package(temporary_directory.path())],
+        ),
         &json!({}),
     );
     let mut context = context(temporary_directory.path());
@@ -283,6 +297,58 @@ fn runs_coverage_with_package_feature_and_target_options() {
 
 #[cfg(unix)]
 #[test]
+fn skips_documentation_tests_without_a_library_target() {
+    let temporary_directory = TemporaryDirectory::new();
+    let root = temporary_directory.path();
+    let binary = json!({
+        "id": "tool",
+        "name": "tool",
+        "manifest_path": root.join("tool/Cargo.toml"),
+        "targets": [{"kind": ["bin"]}],
+    });
+    let environment = Environment::new();
+    let log = prepare_cargo(
+        &environment,
+        root,
+        &workspace_metadata(root, vec![], vec![binary.clone()]),
+        &json!({}),
+    );
+    let mut context = context(root);
+
+    run_coverage(&mut context, false, vec![], None, false, false)
+        .expect("run binary-only workspace coverage");
+    let calls = fs::read_to_string(&log).expect("read binary-only coverage commands");
+    assert!(!calls.contains("--doc"));
+    assert!(calls.contains("llvm-cov --workspace --locked --json --output-path "));
+
+    fs::write(
+        root.join("workspace-metadata.json"),
+        workspace_metadata(root, vec![], vec![binary, library_package(root)]).to_string(),
+    )
+    .expect("add a library to the workspace metadata fixture");
+    fs::write(&log, "").expect("clear fake Cargo log");
+    run_coverage(
+        &mut context,
+        false,
+        vec![],
+        Some("tool".to_owned()),
+        false,
+        false,
+    )
+    .expect("run binary package coverage");
+    let calls = fs::read_to_string(&log).expect("read binary package coverage commands");
+    assert!(!calls.contains("--doc"));
+    assert!(calls.contains("llvm-cov --package tool --locked --json --output-path "));
+
+    fs::write(&log, "").expect("clear fake Cargo log");
+    run_coverage(&mut context, false, vec![], None, false, false)
+        .expect("run mixed workspace coverage");
+    let calls = fs::read_to_string(&log).expect("read mixed workspace coverage commands");
+    assert!(calls.contains("test --workspace --locked --doc\n"));
+}
+
+#[cfg(unix)]
+#[test]
 fn coverage_excludes_unreachable_regions_and_rejects_uncovered_live_regions() {
     let temporary_directory = TemporaryDirectory::new();
     let environment = Environment::new();
@@ -333,7 +399,11 @@ fn rejects_conflicting_coverage_options_and_reports_command_failures() {
     let log = prepare_cargo(
         &environment,
         temporary_directory.path(),
-        &workspace_metadata(temporary_directory.path(), vec![], vec![]),
+        &workspace_metadata(
+            temporary_directory.path(),
+            vec![],
+            vec![library_package(temporary_directory.path())],
+        ),
         &json!({}),
     );
     let mut context = context(temporary_directory.path());
@@ -370,6 +440,15 @@ fn rejects_conflicting_coverage_options_and_reports_command_failures() {
     );
 
     environment.remove("BAKE_TEST_FAIL_ON");
+    environment.set("BAKE_TEST_METADATA_EXIT", "3");
+    assert!(
+        run_coverage(&mut context, false, vec![], None, false, false)
+            .expect_err("Cargo metadata failure should propagate")
+            .to_string()
+            .contains("cargo metadata failed")
+    );
+    environment.set("BAKE_TEST_METADATA_EXIT", "0");
+
     let invalid_report = temporary_directory.path().join("invalid-coverage.json");
     fs::write(&invalid_report, "not JSON").expect("write invalid coverage report");
     environment.set("BAKE_TEST_COVERAGE_REPORT", &invalid_report);

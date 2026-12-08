@@ -2,8 +2,8 @@
 // Copyright, 2026, by Samuel Williams.
 
 use super::{
-    parse_workspace, publishable_to_crates_io, read_external_repositories, read_workspace,
-    required_string,
+    can_skip_documentation_tests, parse_workspace, publishable_to_crates_io,
+    read_external_repositories, read_workspace, required_string,
 };
 use crate::test_support::{Environment, TemporaryDirectory};
 use bake::Registry;
@@ -11,6 +11,66 @@ use serde_json::Value;
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+fn package_with_targets(name: &str, kinds: &[&[&str]]) -> Value {
+    let targets: Vec<_> = kinds.iter().map(|kind| json!({"kind": kind})).collect();
+    json!({"id": format!("{name}-id"), "name": name, "targets": targets})
+}
+
+fn workspace_of(members: &[Value], dependencies: &[Value]) -> Value {
+    let identifiers: Vec<_> = members.iter().map(|member| member["id"].clone()).collect();
+    let packages: Vec<_> = members.iter().chain(dependencies).cloned().collect();
+    json!({"workspace_members": identifiers, "packages": packages})
+}
+
+#[test]
+fn skips_documentation_tests_only_for_selections_without_a_library() {
+    let binaries = workspace_of(
+        &[
+            package_with_targets("tool", &[&["bin"]]),
+            package_with_targets("plugin", &[&["cdylib"]]),
+            package_with_targets("dynamic", &[&["dylib"], &["bin"]]),
+        ],
+        &[package_with_targets("dependency", &[&["lib"]])],
+    );
+    assert!(can_skip_documentation_tests(&binaries, None));
+    assert!(can_skip_documentation_tests(&binaries, Some("tool")));
+    // Unresolved selections, such as a dependency or a package specification, are left to Cargo.
+    assert!(!can_skip_documentation_tests(&binaries, Some("dependency")));
+    assert!(!can_skip_documentation_tests(&binaries, Some("tool@0.1.0")));
+
+    for kinds in [
+        &["lib"][..],
+        &["rlib"],
+        &["proc-macro"],
+        &["cdylib", "rlib"],
+    ] {
+        let workspace = workspace_of(
+            &[
+                package_with_targets("tool", &[&["bin"]]),
+                package_with_targets("library", &[kinds]),
+            ],
+            &[],
+        );
+        assert!(!can_skip_documentation_tests(&workspace, None), "{kinds:?}");
+        assert!(!can_skip_documentation_tests(&workspace, Some("library")));
+        assert!(can_skip_documentation_tests(&workspace, Some("tool")));
+    }
+
+    // Cargo runs documentation tests for an explicit `--doc` even when the library sets `doctest = false`.
+    let disabled = json!({
+        "workspace_members": ["library-id"],
+        "packages": [{"id": "library-id", "name": "library", "targets": [{"kind": ["lib"], "doctest": false}]}]
+    });
+    assert!(!can_skip_documentation_tests(&disabled, None));
+
+    assert!(!can_skip_documentation_tests(&workspace_of(&[], &[]), None));
+    assert!(!can_skip_documentation_tests(&json!({}), None));
+    assert!(!can_skip_documentation_tests(
+        &json!({"workspace_members": []}),
+        None
+    ));
+}
 
 #[test]
 fn normalizes_and_sorts_external_repositories() {

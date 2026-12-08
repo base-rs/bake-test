@@ -39,6 +39,33 @@ pub(crate) fn read_metadata(context: &Context) -> Result<Value> {
         .map_err(|error| Error::new(format!("could not parse Cargo metadata: {error}")))
 }
 
+/// Whether `cargo test --doc` is known to fail for the selection because it has no library to test.
+///
+/// `package` selects workspace members by exact name; otherwise every workspace member is selected. Cargo document-tests `lib`, `rlib`, and `proc-macro` targets, even with `doctest = false`, and fails with "no library targets found" when the selection has none, as in a workspace of binaries. Selections this cannot resolve, such as a package specification with a version or pattern, a dependency, or metadata without workspace or package lists, are not skipped, so Cargo decides.
+pub(crate) fn can_skip_documentation_tests(metadata: &Value, package: Option<&str>) -> bool {
+    let (Some(members), Some(packages)) = (
+        metadata["workspace_members"].as_array(),
+        metadata["packages"].as_array(),
+    ) else {
+        return false;
+    };
+    let mut selected = packages
+        .iter()
+        .filter(|candidate| members.contains(&candidate["id"]))
+        .filter(|candidate| package.is_none_or(|name| candidate["name"] == name))
+        .peekable();
+    selected.peek().is_some() && selected.all(|candidate| !has_documentable_library(candidate))
+}
+
+fn has_documentable_library(package: &Value) -> bool {
+    package["targets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|target| target["kind"].as_array().into_iter().flatten())
+        .any(|kind| matches!(kind.as_str(), Some("lib" | "rlib" | "proc-macro")))
+}
+
 fn parse_workspace(metadata: &Value) -> Result<Workspace> {
     let root = metadata
         .get("workspace_root")
