@@ -46,13 +46,14 @@ fn run(
 /// Run workspace tests and require complete source-region coverage.
 ///
 /// Documentation tests run through Cargo because `cargo-llvm-cov` does not
-/// currently support stable doctest coverage. The remaining test targets run
-/// under `cargo-llvm-cov`; source regions inside `unreachable!()` calls, and
-/// files that workspace packages list with a reason under
-/// `package.metadata.bake.test.coverage.exclude`, are excluded from the
-/// coverage gate. The result always lists each excluded file and its size.
-/// With `--nextest true`, the test targets run under `cargo llvm-cov nextest`
-/// instead, which runs test binaries in parallel; the project's
+/// currently support stable doctest coverage; they are skipped when the
+/// selected workspace packages have no `lib`, `rlib`, or `proc-macro` target to
+/// test. The remaining test targets run under `cargo-llvm-cov`; source regions
+/// inside `unreachable!()` calls, and files that workspace packages list with a
+/// reason under `package.metadata.bake.test.coverage.exclude`, are excluded
+/// from the coverage gate. The result always lists each excluded file and its
+/// size. With `--nextest true`, the test targets run under `cargo llvm-cov
+/// nextest` instead, which runs test binaries in parallel; the project's
 /// `.config/nextest.toml` and `NEXTEST_PROFILE` select its profile.
 #[bake::task(name = "test:coverage")]
 fn run_coverage(
@@ -75,14 +76,18 @@ fn run_coverage(
         ));
     }
 
-    let exclusions = exclusions::read(context)?;
+    let metadata = metadata::read_metadata(context)?;
+    let exclusions = exclusions::parse(&metadata)?;
     run_before_test_hook(context)?;
 
-    let mut doc_arguments = vec!["test".to_owned()];
-    append_package_arguments(&mut doc_arguments, package.as_deref());
-    doc_arguments.extend(["--locked".to_owned(), "--doc".to_owned()]);
-    append_feature_arguments(&mut doc_arguments, all_features, &features);
-    cargo::run(context, &doc_arguments)?;
+    // `cargo test --doc` fails when the selection has no library, as in a workspace of binaries.
+    if !metadata::can_skip_documentation_tests(&metadata, package.as_deref()) {
+        let mut doc_arguments = vec!["test".to_owned()];
+        append_package_arguments(&mut doc_arguments, package.as_deref());
+        doc_arguments.extend(["--locked".to_owned(), "--doc".to_owned()]);
+        append_feature_arguments(&mut doc_arguments, all_features, &features);
+        cargo::run(context, &doc_arguments)?;
+    }
 
     let report = coverage::CoverageReport::new()?;
     let mut coverage_arguments = vec!["llvm-cov".to_owned()];

@@ -1,5 +1,9 @@
 # Releases
 
+## Unreleased
+
+- Skip documentation tests in `test:coverage` when the selected workspace packages have no `lib`, `rlib`, or `proc-macro` target, so that the task works in a workspace of binaries, such as a Cargo subcommand with a private task package, instead of failing because `cargo test --doc` finds no library. Libraries with `doctest = false`, and selections other than a workspace member's exact name, still run them as before.
+
 ## v0.3.10
 
 - Add `--nextest true` to `test:coverage`, which runs the test targets under `cargo llvm-cov nextest`, so that a large workspace's test binaries run in parallel and can record per-test times. Documentation tests still run through `cargo test --doc`.
