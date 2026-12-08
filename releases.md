@@ -1,6 +1,6 @@
 # Releases
 
-## Unreleased
+## v0.3.11
 
 - Skip documentation tests in `test:coverage` when the selected workspace packages have no `lib`, `rlib`, or `proc-macro` target, so that the task works in a workspace of binaries, such as a Cargo subcommand with a private task package, instead of failing because `cargo test --doc` finds no library. Libraries with `doctest = false`, and selections other than a workspace member's exact name, still run them as before.
 

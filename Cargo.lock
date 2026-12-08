@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "bake-test"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "bake",
  "serde_json",
