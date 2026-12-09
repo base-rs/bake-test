@@ -1,5 +1,10 @@
 # Releases
 
+## Unreleased
+
+- Accept any `bake` from 0.20, without an upper bound, so that a task package and the task libraries it links keep resolving to one `bake` when a new major version is released, rather than registering tasks with two.
+- Recommend an open-ended minimum requirement when adding `bake-test` to a task package, and note that projects using `base-project` already link it.
+
 ## v0.3.12
 
 - Install the Bake launcher from the separate `cargo-bake` package in the canonical workflows, and start new caches for the jobs that install it, since caches holding `cargo-bake` installed from `bake` block installing it from `cargo-bake`.
