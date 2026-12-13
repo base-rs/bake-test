@@ -9,11 +9,7 @@ use serde_json::{Value as JsonValue, json};
 use std::fs;
 use std::path::Path;
 
-/// A `test:before` hook that records that it ran. Its function is a closure,
-/// whose result type `Task::new` decides: a value before bake 0.30, and an
-/// outcome from it, so the conversion is the identity until this crate's
-/// lockfile moves to bake 0.30.
-#[allow(clippy::useless_conversion)]
+/// A `test:before` hook that records that it ran.
 fn hook_succeeds() -> Task {
     Task::new("test:before", "", Vec::new(), |context, _| {
         fs::write(context.root().join("before-called"), "yes")?;
