@@ -4,29 +4,37 @@
 use super::{run as run_task, run_coverage, run_external};
 use crate::metadata::Package;
 use crate::test_support::{Environment, TemporaryDirectory};
-use bake::{Arguments, Context, Error, Registry, Result, Task, Value};
+use bake::{Context, Error, Registry, Task, Value};
 use serde_json::{Value as JsonValue, json};
 use std::fs;
 use std::path::Path;
 
-fn hook_succeeds(context: &mut Context, _arguments: &Arguments) -> Result<Value> {
-    fs::write(context.root().join("before-called"), "yes")?;
-    Ok(Value::Null)
+/// A `test:before` hook that records that it ran. Its function is a closure,
+/// whose result type `Task::new` decides: a value before bake 0.30, and an
+/// outcome from it, so the conversion is the identity until this crate's
+/// lockfile moves to bake 0.30.
+#[allow(clippy::useless_conversion)]
+fn hook_succeeds() -> Task {
+    Task::new("test:before", "", Vec::new(), |context, _| {
+        fs::write(context.root().join("before-called"), "yes")?;
+        Ok(Value::Null.into())
+    })
 }
 
-fn hook_fails(_context: &mut Context, _arguments: &Arguments) -> Result<Value> {
-    Err(Error::new("pre-test hook failed"))
+/// A `test:before` hook that fails.
+fn hook_fails() -> Task {
+    Task::new("test:before", "", Vec::new(), |_, _| {
+        Err(Error::new("pre-test hook failed"))
+    })
 }
 
 fn context(root: &Path) -> Context {
     Registry::new().context(root)
 }
 
-fn context_with_hook(root: &Path, hook: fn(&mut Context, &Arguments) -> Result<Value>) -> Context {
+fn context_with_hook(root: &Path, hook: fn() -> Task) -> Context {
     let mut registry = Registry::new();
-    registry
-        .register(Task::new("test:before", "", Vec::new(), hook))
-        .expect("register the test hook");
+    registry.register(hook()).expect("register the test hook");
     registry.context(root)
 }
 
