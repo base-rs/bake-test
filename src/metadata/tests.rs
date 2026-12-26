@@ -544,7 +544,7 @@ fn accepts_selection_options_and_anything_after_the_test_binaries_separator() {
         "-p",
         "client",
         "-p",
-        "app@0.*",
+        "app*",
         "--package=report",
         "--exclude",
         "clean",
@@ -691,6 +691,10 @@ fn rejects_invalid_consumer_coverage_settings() {
         (
             json!([{"repository": "o/a", "arguments": ["--package=registry+https://github.com/rust-lang/crates.io-index#app"]}]),
             "arguments select the package \"registry+https://github.com/rust-lang/crates.io-index#app\" by a qualified specification",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["-p", "app@0.*"]}]),
+            "arguments select the package \"app@0.*\" by a qualified specification",
         ),
         (
             json!([{"repository": "o/a", "arguments": ["--package", "app:0.5"]}]),

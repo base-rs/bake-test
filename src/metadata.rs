@@ -370,10 +370,8 @@ fn read_coverage_runs(entry: &Value, name: &str) -> Result<Option<Vec<Vec<String
                         "leave {option:?} without a value; give it one, not empty and not starting with `-`, in the next argument before any `--` or after `=`"
                     )));
                 }
-                if matches!(option, "-p" | "--package")
-                    && !value.contains(PACKAGE_PATTERN)
-                    && value.contains(['@', ':', '#', '/'])
-                {
+                // A pattern matches only package names, which cannot hold these characters either.
+                if matches!(option, "-p" | "--package") && value.contains(['@', ':', '#', '/']) {
                     return Err(error(format!(
                         "select the package {value:?} by a qualified specification, which can name a package outside the consumer's workspace that shares a member's name; select it by its bare name"
                     )));
