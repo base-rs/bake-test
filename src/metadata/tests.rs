@@ -510,7 +510,7 @@ fn reads_consumer_coverage_settings_of_external_repositories() {
 }
 
 #[test]
-fn accepts_reserved_flags_after_the_test_binaries_separator() {
+fn accepts_selection_options_and_anything_after_the_test_binaries_separator() {
     let repositories = read_external_repositories(
         &external(json!([{"repository": "o/a", "arguments": ["--lib", "--", "--json"]}])),
         Path::new("."),
@@ -525,18 +525,53 @@ fn accepts_reserved_flags_after_the_test_binaries_separator() {
         ]])
     );
 
-    // An option's value may share a subcommand's name.
+    // Every allowed option, and values that share a subcommand's or an option's name.
+    let run = [
+        "--workspace",
+        "--all-targets",
+        "--lib",
+        "--bins",
+        "--tests",
+        "--examples",
+        "--benches",
+        "--all-features",
+        "--no-default-features",
+        "-r",
+        "--release",
+        "--locked",
+        "--frozen",
+        "--offline",
+        "-p",
+        "client",
+        "--package=report",
+        "--exclude",
+        "clean",
+        "-F",
+        "a b",
+        "--features=c",
+        "--bin",
+        "server",
+        "--test",
+        "show-env",
+        "--example=demo",
+        "--bench",
+        "speed",
+        "--profile",
+        "coverage",
+        "--target=x86_64-unknown-linux-gnu",
+        "--",
+        "--no-run",
+    ];
     let repositories = read_external_repositories(
-        &external(json!([{"repository": "o/a", "arguments": ["nextest", "--package", "report", "--test", "clean"]}])),
+        &external(json!([{"repository": "o/a", "arguments": &run[..]}])),
         Path::new("."),
     )
-    .expect("a package and a test named like subcommands");
+    .expect("every allowed option");
     assert_eq!(
-        repositories[0]
-            .coverage_runs
-            .as_ref()
-            .map(|runs| runs[0].len()),
-        Some(5)
+        repositories[0].coverage_runs,
+        Some(vec![
+            run.iter().map(|argument| (*argument).to_owned()).collect()
+        ])
     );
 }
 
@@ -589,35 +624,51 @@ fn rejects_invalid_consumer_coverage_settings() {
         ),
         (
             json!([{"repository": "o/a", "arguments": ["--workspace", "--no-run"]}]),
-            "arguments cannot include --no-run",
+            "arguments cannot include --no-run: test:coverage:consumers accepts before a `--` only the options that select what is built and tested, --workspace, --all-targets,",
         ),
         (
             json!([{"repository": "o/a", "arguments": [["--lib"], ["--output-path=x.json"]]}]),
-            "arguments cannot include --output-path",
-        ),
-        (
-            json!([{"repository": "o/a", "arguments": ["--ignore-filename-regex", "generated"]}]),
-            "arguments cannot include --ignore-filename-regex",
+            "arguments cannot include --output-path:",
         ),
         (
             json!([{"repository": "o/a", "arguments": ["--fail-under-regions=90"]}]),
-            "arguments cannot include --fail-under-regions: test:coverage:consumers reports and does not gate",
+            "arguments cannot include --fail-under-regions:",
         ),
         (
             json!([{"repository": "o/a", "arguments": [["--lib"], ["report"]]}]),
-            "cannot name the cargo llvm-cov subcommand report",
+            "arguments cannot include report:",
         ),
         (
             json!([{"repository": "o/a", "arguments": ["--release", "show-env"]}]),
-            "cannot name the cargo llvm-cov subcommand show-env",
+            "arguments cannot include show-env:",
         ),
         (
-            json!([{"repository": "o/a", "arguments": ["--no-clean"]}]),
-            "arguments cannot include --no-clean",
+            json!([{"repository": "o/a", "arguments": ["nextest", "--lib"]}]),
+            "arguments cannot include nextest:",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["-pclient"]}]),
+            "arguments cannot include -pclient:",
         ),
         (
             json!([{"repository": "o/a", "arguments": ["--target-dir", "shared"]}]),
-            "arguments cannot include --target-dir",
+            "arguments cannot include --target-dir:",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--lib", "--package"]}]),
+            "arguments give --package no value; put its value next, before any `--`",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--package", "--", "client"]}]),
+            "arguments give --package no value",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["-p", "--no-run"]}]),
+            "arguments give -p no value",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--lib=yes"]}]),
+            "arguments give --lib a value, but it takes none",
         ),
     ];
     for (entries, expected) in invalid {

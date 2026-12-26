@@ -283,92 +283,75 @@ const EXTERNAL_KEYS: [&str; 6] = [
     "arguments",
 ];
 
-/// The cargo-llvm-cov flags that `test:coverage:consumers` sets itself, or that would stop a run from testing and writing the full JSON report it reads.
-const RESERVED_ARGUMENTS: [&str; 19] = [
-    "--no-run",
-    "--no-report",
-    "--summary-only",
-    "--skip-functions",
-    "--json",
-    "--lcov",
-    "--cobertura",
-    "--codecov",
-    "--text",
-    "--html",
-    "--open",
-    "--output-path",
-    "--output-dir",
-    "--dep-coverage",
-    "--no-rustc-wrapper",
-    "--ignore-filename-regex",
-    "--remap-path-prefix",
-    // Keeps the profiles of earlier runs, in the consumer's kept target directory.
-    "--no-clean",
-    // Overrides the consumer's own target directory.
-    "--target-dir",
+/// The cargo-llvm-cov flags a consumer's run may set before a `--`, which select what is built and tested. Every other option is refused, since it could change the report the task reads, gate on coverage, or stop the run from testing, and so are options that later versions of cargo-llvm-cov add.
+const ALLOWED_FLAGS: [&str; 14] = [
+    "--workspace",
+    "--all-targets",
+    "--lib",
+    "--bins",
+    "--tests",
+    "--examples",
+    "--benches",
+    "--all-features",
+    "--no-default-features",
+    "-r",
+    "--release",
+    "--locked",
+    "--frozen",
+    "--offline",
 ];
 
-/// Prefixes of cargo-llvm-cov's coverage thresholds, which would let a consumer's coverage fail the task, which only reports.
-const RESERVED_PREFIXES: [&str; 2] = ["--fail-under-", "--fail-uncovered-"];
-
-/// The cargo-llvm-cov subcommands that do not run tests, and so would report profiles left by an earlier run. cargo-llvm-cov reads the first value that is not an option's as its subcommand, wherever it is.
-const RESERVED_SUBCOMMANDS: [&str; 4] = ["report", "clean", "show-env", "nextest-archive"];
-
-/// The cargo-llvm-cov options whose value is the next argument, when not given with `=`.
-const VALUE_OPTIONS: [&str; 22] = [
+/// The options a consumer's run may set before a `--` that take a value, as the next argument or, for a long option, after `=`.
+const ALLOWED_VALUE_OPTIONS: [&str; 11] = [
     "-p",
     "--package",
     "--exclude",
-    "--exclude-from-test",
-    "--exclude-from-report",
     "-F",
     "--features",
-    "--target",
-    "--profile",
-    "--cargo-profile",
-    "--manifest-path",
-    "-j",
-    "--jobs",
-    "--color",
     "--bin",
-    "--example",
     "--test",
+    "--example",
     "--bench",
-    "--failure-mode",
-    "-Z",
-    "--config",
-    "--target-dir",
+    "--profile",
+    "--target",
 ];
 
-/// One run for an array of strings, and one run for each array in an array of arrays of strings.
+/// One run for an array of strings, and one run for each array in an array of arrays of strings, each made only of the allowed options before a `--`.
 fn read_coverage_runs(entry: &Value) -> Result<Option<Vec<Vec<String>>>> {
     let runs = read_coverage_arguments(entry)?;
     for run in runs.iter().flatten() {
-        let options: Vec<_> = run
-            .iter()
-            .take_while(|argument| *argument != "--")
-            .collect();
-        for (index, argument) in options.iter().enumerate() {
-            let value = index > 0 && VALUE_OPTIONS.contains(&options[index - 1].as_str());
-            if !value && RESERVED_SUBCOMMANDS.contains(&argument.as_str()) {
-                return Err(Error::new(format!(
-                    "Cargo metadata external test arguments cannot name the cargo llvm-cov subcommand {argument}: test:coverage:consumers needs every run to run the tests"
-                )));
+        let mut options = run.iter().take_while(|argument| *argument != "--");
+        while let Some(argument) = options.next() {
+            if ALLOWED_FLAGS.contains(&argument.as_str()) {
+                continue;
             }
-            let flag = argument.split('=').next().unwrap_or(argument);
-            if RESERVED_PREFIXES
-                .iter()
-                .any(|prefix| flag.starts_with(prefix))
-            {
-                return Err(Error::new(format!(
-                    "Cargo metadata external test arguments cannot include {flag}: test:coverage:consumers reports and does not gate on coverage"
-                )));
+            if ALLOWED_VALUE_OPTIONS.contains(&argument.as_str()) {
+                if options.next().is_none_or(|value| value.starts_with('-')) {
+                    return Err(Error::new(format!(
+                        "Cargo metadata external test arguments give {argument} no value; put its value next, before any `--`"
+                    )));
+                }
+                continue;
             }
-            if RESERVED_ARGUMENTS.contains(&flag) {
-                return Err(Error::new(format!(
-                    "Cargo metadata external test arguments cannot include {flag}: test:coverage:consumers sets the report options itself, and needs every run to test and write a full JSON report"
-                )));
-            }
+            let name = match argument.split_once('=') {
+                Some((name, _)) if name.starts_with("--") => {
+                    if ALLOWED_VALUE_OPTIONS.contains(&name) {
+                        continue;
+                    }
+                    if ALLOWED_FLAGS.contains(&name) {
+                        return Err(Error::new(format!(
+                            "Cargo metadata external test arguments give {name} a value, but it takes none"
+                        )));
+                    }
+                    name
+                }
+                _ => argument.as_str(),
+            };
+            return Err(Error::new(format!(
+                "Cargo metadata external test arguments cannot include {name}: test:coverage:consumers accepts before a `--` only the options that select what is built and tested, {}, and {}, and passes everything after the `--` to the test binaries",
+                ALLOWED_FLAGS.join(", "),
+                ALLOWED_VALUE_OPTIONS.join(", ")
+            )));
         }
     }
     Ok(runs)
