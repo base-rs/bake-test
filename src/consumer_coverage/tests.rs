@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use super::{ConsumerCoverage, Measurement, measure};
+use super::{ConsumerCoverage, Measurement, check_selection, measure, package_name};
 use crate::external::Checkout;
 use crate::metadata::{ExternalRepository, Package};
 use crate::test_support::{Environment, TemporaryDirectory};
@@ -140,6 +140,7 @@ impl Fixture {
             .map(|repository| Checkout {
                 repository,
                 path: self.base().join(&repository.name),
+                patched: vec![self.package.name.clone()],
             })
             .collect();
         measure(
@@ -333,4 +334,67 @@ fn reports_runs_it_cannot_start_or_read() {
 
     fixture.fixture("workspace", "coverage.json", "{}");
     assert!(measure(&[]).contains("invalid cargo-llvm-cov JSON report"));
+}
+
+#[test]
+fn reads_the_package_name_of_a_package_id_specification() {
+    for (spec, name) in [
+        ("library", "library"),
+        ("library@0.4.1", "library"),
+        ("https://github.com/socketry/library", "library"),
+        ("https://github.com/socketry/library/#0.4.1", "library"),
+        ("https://github.com/socketry/tools#library@0.4.1", "library"),
+        ("path+file:///home/user/library", "library"),
+        (
+            "registry+https://github.com/rust-lang/crates.io-index#library",
+            "library",
+        ),
+    ] {
+        assert_eq!(package_name(spec), name, "{spec}");
+    }
+}
+
+#[test]
+fn refuses_selecting_a_patched_package_in_a_consumer() {
+    let check = |run: &[&str]| {
+        let repository = repository("alpha", runs(&[&["--lib"], run]));
+        check_selection(&Checkout {
+            repository: &repository,
+            path: PathBuf::from("alpha"),
+            patched: vec!["library".to_owned(), "runtime".to_owned()],
+        })
+        .map_err(|error| error.to_string())
+    };
+    assert_eq!(
+        check(&["-p", "app", "--package=tools@1.0", "--", "-p", "library"]),
+        Ok(())
+    );
+    assert_eq!(check(&["-p"]), Ok(()));
+    for run in [
+        &["-p", "library"][..],
+        &["--package", "app", "--package=runtime@0.8.0"],
+        &["--package", "https://github.com/socketry/library#0.4.1"],
+    ] {
+        let error = check(run).expect_err("a patched package");
+        assert!(
+            error.starts_with("external repository \"alpha\" selects the package \"")
+                && error.ends_with("which is patched into it, so its own tests would count as the consumer's; select the consumer's own packages"),
+            "{error}"
+        );
+    }
+    assert!(check(&["--package=lib*"]).expect_err("a pattern").contains(
+        "selects the package pattern \"lib*\", which could match a package patched into it"
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_a_patched_package_before_running_anything() {
+    let fixture = Fixture::new();
+    let error = fixture
+        .measure(&[repository("alpha", runs(&[&["-p", "library"]]))], 1)
+        .expect_err("alpha selects the library")
+        .to_string();
+    assert!(error.contains("selects the package \"library\""), "{error}");
+    assert!(!fixture.target.join("consumer-coverage").exists());
 }

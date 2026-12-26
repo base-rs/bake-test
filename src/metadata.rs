@@ -172,8 +172,13 @@ pub(crate) fn read_external_repositories(
                 .keys()
                 .find(|key| !EXTERNAL_KEYS.contains(&key.as_str()))
         }) {
+            let entry = entry
+                .get("repository")
+                .and_then(Value::as_str)
+                .map(|repository| format!(" for {repository:?}"))
+                .unwrap_or_default();
             return Err(Error::new(format!(
-                "Cargo metadata external test entry has unknown key {key:?}; expected {}",
+                "Cargo metadata external test entry{entry} has unknown key {key:?}; expected {}",
                 EXTERNAL_KEYS.join(", ")
             )));
         }
@@ -202,12 +207,14 @@ pub(crate) fn read_external_repositories(
         validate_checkout_name(&name)?;
 
         let coverage_runs = read_coverage_runs(entry, &name)?;
+        let patch = read_patch(entry, &name)?;
+        let coverage = read_coverage(entry, &name)?;
         repositories.push(ExternalRepository {
             repository: clone_url(&repository)?,
             branch,
             name,
-            patch: read_patch(entry)?,
-            coverage: read_coverage(entry)?,
+            patch,
+            coverage,
             coverage_runs,
         });
     }
@@ -253,7 +260,7 @@ pub(crate) fn read_external_repositories(
     Ok(repositories)
 }
 
-fn read_patch(entry: &Value) -> Result<Vec<String>> {
+fn read_patch(entry: &Value, name: &str) -> Result<Vec<String>> {
     let Some(patch) = entry.get("patch") else {
         return Ok(Vec::new());
     };
@@ -261,17 +268,21 @@ fn read_patch(entry: &Value) -> Result<Vec<String>> {
         .as_array()
         .and_then(|names| strings(names))
         .ok_or_else(|| {
-            Error::new("Cargo metadata external test patch must be an array of checkout names")
+            Error::new(format!(
+                "Cargo metadata external test entry {name:?}: patch must be an array of checkout names"
+            ))
         })
 }
 
-fn read_coverage(entry: &Value) -> Result<bool> {
+fn read_coverage(entry: &Value, name: &str) -> Result<bool> {
     let Some(coverage) = entry.get("coverage") else {
         return Ok(true);
     };
-    coverage
-        .as_bool()
-        .ok_or_else(|| Error::new("Cargo metadata external test coverage must be a boolean"))
+    coverage.as_bool().ok_or_else(|| {
+        Error::new(format!(
+            "Cargo metadata external test entry {name:?}: coverage must be a boolean"
+        ))
+    })
 }
 
 /// The keys of an external entry, which rejects others so that a mistyped key, such as `patches`, fails rather than being ignored.
@@ -322,7 +333,7 @@ const WORKSPACE_OPTIONS: [&str; 2] = ["--exclude", "--exclude-from-test"];
 
 /// One run for an array of strings, and one run for each array in an array of arrays of strings, each made only of the allowed options before a `--`.
 fn read_coverage_runs(entry: &Value, name: &str) -> Result<Option<Vec<Vec<String>>>> {
-    let runs = read_coverage_arguments(entry)?;
+    let runs = read_coverage_arguments(entry, name)?;
     let error = |message: String| {
         Error::new(format!(
             "Cargo metadata external test entry {name:?}: arguments {message}"
@@ -369,20 +380,20 @@ fn read_coverage_runs(entry: &Value, name: &str) -> Result<Option<Vec<Vec<String
 /// The error for an argument outside the allowlist, before a `--`.
 fn refused(error: &impl Fn(String) -> Error, argument: &str) -> Error {
     error(format!(
-        "cannot include {argument:?}: test:coverage:consumers accepts before a `--` only the options that select what is built and tested, {}, and {}, and passes everything after the `--` to the test binaries",
+        "cannot include {argument:?}: before a `--`, test:coverage:consumers accepts only the options that select what is built and tested, the flags {} and the options with a value {}, and it passes everything after the `--` to the test binaries",
         ALLOWED_FLAGS.join(", "),
         ALLOWED_VALUE_OPTIONS.join(", ")
     ))
 }
 
-fn read_coverage_arguments(entry: &Value) -> Result<Option<Vec<Vec<String>>>> {
+fn read_coverage_arguments(entry: &Value, name: &str) -> Result<Option<Vec<Vec<String>>>> {
     let Some(arguments) = entry.get("arguments") else {
         return Ok(None);
     };
     let invalid = || {
-        Error::new(
-            "Cargo metadata external test arguments must be a nonempty array of strings, the Cargo arguments of one coverage run, or of arrays of strings, one for each run",
-        )
+        Error::new(format!(
+            "Cargo metadata external test entry {name:?}: arguments must be a nonempty array of strings, the Cargo arguments of one coverage run, or of arrays of strings, one for each run",
+        ))
     };
     let items = arguments
         .as_array()

@@ -624,7 +624,7 @@ fn rejects_invalid_consumer_coverage_settings() {
         ),
         (
             json!([{"repository": "o/a", "arguments": ["--workspace", "--no-run"]}]),
-            "arguments cannot include \"--no-run\": test:coverage:consumers accepts before a `--` only the options that select what is built and tested, --workspace, --all-targets,",
+            "arguments cannot include \"--no-run\": before a `--`, test:coverage:consumers accepts only the options that select what is built and tested, the flags --workspace, --all-targets,",
         ),
         (
             json!([{"repository": "o/a", "arguments": [["--lib"], ["--output-path=x.json"]]}]),

@@ -43,6 +43,8 @@ pub(crate) fn select(
 pub(crate) struct Checkout<'a> {
     pub repository: &'a ExternalRepository,
     pub path: PathBuf,
+    /// The names of the packages patched into it: this workspace's, and those of every checkout it reaches through `patch`.
+    pub patched: Vec<String>,
 }
 
 /// Check out `selected`, with the repositories they name in `patch`, and those name, then patch each selected checkout with this workspace's packages and those of every checkout it reaches so, update its lockfile, and check that the patches are selected.
@@ -88,7 +90,11 @@ pub(crate) fn prepare<'a>(
         manifest::patch_checkout(&path, &packages)?;
         cargo::update_in(&path)?;
         ensure_local_patches_are_selected(&path, &packages)?;
-        checkouts.push(Checkout { repository, path });
+        checkouts.push(Checkout {
+            repository,
+            path,
+            patched: packages.into_iter().map(|package| package.name).collect(),
+        });
     }
     Ok(checkouts)
 }
