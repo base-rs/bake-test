@@ -20,6 +20,12 @@ pub(crate) struct ExternalRepository {
     pub repository: String,
     pub branch: String,
     pub name: String,
+    /// The checkout names of other configured repositories whose crates.io-publishable packages this checkout is also patched with, as a consumer that depends on one of them needs.
+    pub patch: Vec<String>,
+    /// Whether `test:coverage:consumers` measures this repository's tests.
+    pub coverage: bool,
+    /// The Cargo arguments of each of the repository's `test:coverage:consumers` runs, or `None` for the task's default.
+    pub coverage_runs: Option<Vec<Vec<String>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -30,6 +36,15 @@ pub(crate) struct Workspace {
 
 pub(crate) fn read_workspace(context: &Context) -> Result<Workspace> {
     parse_workspace(&read_metadata(context)?)
+}
+
+/// The directory Cargo builds the workspace in, from its metadata, which accounts for `CARGO_TARGET_DIR` and the `build.target-dir` setting.
+pub(crate) fn target_directory(metadata: &Value) -> Result<PathBuf> {
+    metadata
+        .get("target_directory")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .ok_or_else(|| Error::new("Cargo metadata did not contain a target directory"))
 }
 
 /// Reads the current workspace's Cargo metadata without dependencies.
@@ -66,12 +81,23 @@ fn has_documentable_library(package: &Value) -> bool {
         .any(|kind| matches!(kind.as_str(), Some("lib" | "rlib" | "proc-macro")))
 }
 
-fn parse_workspace(metadata: &Value) -> Result<Workspace> {
+pub(crate) fn parse_workspace(metadata: &Value) -> Result<Workspace> {
     let root = metadata
         .get("workspace_root")
         .and_then(Value::as_str)
         .map(PathBuf::from)
         .ok_or_else(|| Error::new("Cargo metadata did not contain a workspace root"))?;
+    let packages = parse_packages(metadata)?;
+    let external_repositories = read_external_repositories(metadata, &root)?;
+
+    Ok(Workspace {
+        packages,
+        external_repositories,
+    })
+}
+
+/// The crates.io-publishable workspace members in a workspace's metadata, sorted by name.
+pub(crate) fn parse_packages(metadata: &Value) -> Result<Vec<Package>> {
     let workspace_members = metadata
         .get("workspace_members")
         .and_then(Value::as_array)
@@ -118,12 +144,7 @@ fn parse_workspace(metadata: &Value) -> Result<Workspace> {
         }
     }
 
-    let external_repositories = read_external_repositories(metadata, &root)?;
-
-    Ok(Workspace {
-        packages,
-        external_repositories,
-    })
+    Ok(packages)
 }
 
 pub(crate) fn read_external_repositories(
@@ -174,6 +195,9 @@ pub(crate) fn read_external_repositories(
             repository: clone_url(&repository)?,
             branch,
             name,
+            patch: read_patch(entry)?,
+            coverage: read_coverage(entry)?,
+            coverage_runs: read_coverage_runs(entry)?,
         });
     }
 
@@ -186,8 +210,80 @@ pub(crate) fn read_external_repositories(
             )));
         }
     }
+    for repository in &repositories {
+        for name in &repository.patch {
+            if *name == repository.name {
+                return Err(Error::new(format!(
+                    "external repository {:?} names itself in patch; list the other checkouts it depends on",
+                    repository.name
+                )));
+            }
+            if !repositories.iter().any(|other| other.name == *name) {
+                return Err(Error::new(format!(
+                    "external repository {:?} names {name:?} in patch, which is not the checkout name of a configured external repository",
+                    repository.name
+                )));
+            }
+        }
+    }
 
     Ok(repositories)
+}
+
+fn read_patch(entry: &Value) -> Result<Vec<String>> {
+    let Some(patch) = entry.get("patch") else {
+        return Ok(Vec::new());
+    };
+    patch
+        .as_array()
+        .and_then(|names| strings(names))
+        .ok_or_else(|| {
+            Error::new("Cargo metadata external test patch must be an array of checkout names")
+        })
+}
+
+fn read_coverage(entry: &Value) -> Result<bool> {
+    let Some(coverage) = entry.get("coverage") else {
+        return Ok(true);
+    };
+    coverage
+        .as_bool()
+        .ok_or_else(|| Error::new("Cargo metadata external test coverage must be a boolean"))
+}
+
+/// One run for an array of strings, and one run for each array in an array of arrays of strings.
+fn read_coverage_runs(entry: &Value) -> Result<Option<Vec<Vec<String>>>> {
+    let Some(arguments) = entry.get("arguments") else {
+        return Ok(None);
+    };
+    let invalid = || {
+        Error::new(
+            "Cargo metadata external test arguments must be a nonempty array of strings, the Cargo arguments of one coverage run, or of arrays of strings, one for each run",
+        )
+    };
+    let items = arguments
+        .as_array()
+        .filter(|items| !items.is_empty())
+        .ok_or_else(invalid)?;
+    if let Some(run) = strings(items) {
+        return Ok(Some(vec![run]));
+    }
+    items
+        .iter()
+        .map(|run| {
+            run.as_array()
+                .and_then(|run| strings(run))
+                .ok_or_else(invalid)
+        })
+        .collect::<Result<_>>()
+        .map(Some)
+}
+
+fn strings(items: &[Value]) -> Option<Vec<String>> {
+    items
+        .iter()
+        .map(|item| item.as_str().map(str::to_owned))
+        .collect()
 }
 
 fn root_package_metadata<'a>(metadata: &'a Value, workspace_root: &Path) -> Option<&'a Value> {

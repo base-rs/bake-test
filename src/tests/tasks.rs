@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use super::{list_external, run as run_task, run_coverage, run_external};
+use super::{list_external, run as run_task, run_consumer_coverage, run_coverage, run_external};
 use crate::metadata::Package;
 use crate::test_support::{Environment, TemporaryDirectory};
 use bake::{Context, Error, Registry, Task, Value};
@@ -105,6 +105,7 @@ fn workspace_metadata(
 ) -> JsonValue {
     json!({
         "workspace_root": root,
+        "target_directory": root.join("target"),
         "workspace_members": packages.iter().filter_map(|package| package["id"].as_str().map(str::to_owned)).collect::<Vec<_>>(),
         "packages": packages,
         "metadata": {"bake": {"test": {"external": external}}}
@@ -949,5 +950,308 @@ fn propagates_configured_external_test_failures() {
         !fs::read_to_string(log)
             .expect("read fake Cargo calls")
             .is_empty()
+    );
+}
+
+#[cfg(unix)]
+fn install_git(environment: &Environment, root: &Path) -> std::path::PathBuf {
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).expect("create fake command directory");
+    crate::test_support::install_fake_git(&bin);
+    environment.prepend_path(&bin);
+    let git_log = root.join("git.log");
+    fs::write(&git_log, "").expect("create fake Git log");
+    environment.set("BAKE_TEST_GIT_LOG", &git_log);
+    git_log
+}
+
+#[cfg(unix)]
+#[test]
+fn consumer_coverage_skips_unconfigured_and_rejects_unpatchable_workspaces() {
+    let temporary_directory = TemporaryDirectory::new();
+    let root = temporary_directory.path();
+    let environment = Environment::new();
+    let log = prepare_cargo(
+        &environment,
+        root,
+        &workspace_metadata(root, vec![], vec![]),
+        &json!({}),
+    );
+    let mut context = context(root);
+    assert_eq!(
+        run_consumer_coverage(&mut context, None)
+            .expect("no consumers configured")
+            .to_string(),
+        "No downstream repositories are configured for consumer coverage"
+    );
+
+    let (_, package_metadata) = local_package(root);
+    let metadata_path = root.join("workspace-metadata.json");
+    fs::write(
+        &metadata_path,
+        workspace_metadata(
+            root,
+            vec![json!({"repository": "socketry/left-out", "coverage": false})],
+            vec![package_metadata],
+        )
+        .to_string(),
+    )
+    .expect("write metadata with a consumer left out");
+    assert_eq!(
+        run_consumer_coverage(&mut context, Some(2))
+            .expect("every consumer is left out")
+            .to_string(),
+        "No downstream repositories are configured for consumer coverage"
+    );
+    assert!(
+        !fs::read_to_string(&log)
+            .expect("read fake Cargo calls")
+            .contains("llvm-cov")
+    );
+
+    fs::write(
+        &metadata_path,
+        workspace_metadata(
+            root,
+            vec![json!({"repository": "socketry/downstream"})],
+            vec![],
+        )
+        .to_string(),
+    )
+    .expect("write metadata without packages");
+    assert!(
+        run_consumer_coverage(&mut context, None)
+            .expect_err("consumer coverage requires local packages")
+            .to_string()
+            .contains("no crates.io packages to patch into downstream coverage runs")
+    );
+    assert!(
+        run_consumer_coverage(&mut context, Some(0))
+            .expect_err("no jobs at once")
+            .to_string()
+            .contains("--jobs must be at least 1")
+    );
+}
+
+/// A workspace with a local package and three consumers: alpha, which depends on beta and is patched with it; beta, with arguments of its own; and gamma, left out.
+#[cfg(unix)]
+fn consumer_workspace(
+    environment: &Environment,
+    root: &Path,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let (package, package_metadata) = local_package(root);
+    let metadata = workspace_metadata(
+        root,
+        vec![
+            json!({"repository": "socketry/alpha", "patch": ["beta"]}),
+            json!({"repository": "socketry/beta", "arguments": ["--lib"]}),
+            json!({"repository": "socketry/gamma", "coverage": false}),
+        ],
+        vec![package_metadata.clone()],
+    );
+    let beta = json!({
+        "id": "beta-id",
+        "name": "beta",
+        "version": "0.2.0",
+        "manifest_path": root.join("external/beta/Cargo.toml"),
+    });
+    let log = prepare_cargo(
+        environment,
+        root,
+        &metadata,
+        &json!({
+            "packages": [
+                {"id": package.package_identifier, "name": package.name},
+                {"id": "beta-id", "name": "beta"},
+            ],
+            "resolve": {"nodes": [{"deps": [{"pkg": package.package_identifier}, {"pkg": "beta-id"}]}]}
+        }),
+    );
+    let fixtures = root.join("fixtures");
+    fs::create_dir_all(fixtures.join("beta")).expect("create beta's fixtures");
+    fs::write(
+        fixtures.join("beta/metadata.json"),
+        workspace_metadata(&root.join("external/beta"), vec![], vec![beta]).to_string(),
+    )
+    .expect("write beta's metadata");
+    environment.set("BAKE_TEST_FIXTURES", &fixtures);
+    let git_log = install_git(environment, root);
+    (log, git_log)
+}
+
+#[cfg(unix)]
+#[test]
+fn consumer_coverage_measures_patched_consumers() {
+    let temporary_directory = TemporaryDirectory::new();
+    let root = temporary_directory.path();
+    let environment = Environment::new();
+    let (log, git_log) = consumer_workspace(&environment, root);
+    let mut context = context_with_hook(root, hook_succeeds);
+
+    let coverage = run_consumer_coverage(&mut context, None).expect("measure the consumers");
+    let text = coverage.to_string();
+    assert!(
+        text.starts_with("Consumer coverage of 1 source region that"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\n  alpha: reaches 1 of the 1 region its build contains"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\n  beta: reaches 1 of the 1 region its build contains"),
+        "{text}"
+    );
+    assert!(root.join("before-called").exists());
+
+    let git_calls = fs::read_to_string(git_log).expect("read Git calls");
+    assert!(
+        git_calls.contains("socketry/alpha") && git_calls.contains("socketry/beta"),
+        "{git_calls}"
+    );
+    assert!(!git_calls.contains("gamma"), "{git_calls}");
+
+    let alpha =
+        fs::read_to_string(root.join("external/alpha/Cargo.toml")).expect("read alpha's manifest");
+    assert!(
+        alpha.contains("local = { path = \"../../local\" }"),
+        "{alpha}"
+    );
+    assert!(alpha.contains("beta = { path = \"../beta\" }"), "{alpha}");
+    let beta =
+        fs::read_to_string(root.join("external/beta/Cargo.toml")).expect("read beta's manifest");
+    assert!(
+        beta.contains("local = { path = \"../../local\" }") && !beta.contains("beta ="),
+        "{beta}"
+    );
+
+    let calls = fs::read_to_string(log).expect("read Cargo calls");
+    assert_eq!(calls.matches("update").count(), 2, "{calls}");
+    assert!(
+        calls.contains("llvm-cov --workspace --locked --all-targets --all-features --json"),
+        "{calls}"
+    );
+    assert!(
+        calls.contains("llvm-cov --workspace --all-targets --all-features --no-rustc-wrapper --dep-coverage local --json"),
+        "{calls}"
+    );
+    assert!(
+        calls.contains("llvm-cov --lib --no-rustc-wrapper --dep-coverage local --json"),
+        "{calls}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn consumer_coverage_reports_preparation_failures() {
+    let temporary_directory = TemporaryDirectory::new();
+    let root = temporary_directory.path();
+    let environment = Environment::new();
+    consumer_workspace(&environment, root);
+    let beta_metadata = root.join("fixtures/beta/metadata.json");
+    let mut context = context(root);
+    // A fresh checkout each time: the fake Git gives every existing checkout the same origin.
+    let failure = |context: &mut Context| {
+        let _ = fs::remove_dir_all(root.join("external"));
+        run_consumer_coverage(context, Some(1))
+            .expect_err("consumer coverage should fail")
+            .to_string()
+    };
+
+    let (_, local) = local_package(root);
+    fs::write(
+        &beta_metadata,
+        workspace_metadata(&root.join("external/beta"), vec![], vec![local]).to_string(),
+    )
+    .expect("write beta's metadata with a clashing package");
+    assert!(failure(&mut context).contains("also publishes a package named \"local\""));
+
+    fs::write(&beta_metadata, "not json").expect("write invalid metadata for beta");
+    assert!(failure(&mut context).contains("could not parse Cargo metadata of"));
+
+    fs::write(&beta_metadata, "{}").expect("write metadata without packages for beta");
+    assert!(failure(&mut context).contains("did not contain workspace members"));
+
+    fs::write(root.join("fixtures/beta/fail"), "").expect("fail beta's Cargo commands");
+    assert!(failure(&mut context).contains("fake metadata failure in beta"));
+    fs::remove_file(root.join("fixtures/beta/fail")).expect("restore beta's Cargo commands");
+
+    environment.set("BAKE_TEST_METADATA_EXIT", "7");
+    assert!(failure(&mut context).contains("cargo metadata failed"));
+    environment.set("BAKE_TEST_METADATA_EXIT", "0");
+
+    let mut metadata: JsonValue = serde_json::from_str(
+        &fs::read_to_string(root.join("workspace-metadata.json")).expect("read the metadata"),
+    )
+    .expect("parse the metadata");
+    metadata
+        .as_object_mut()
+        .expect("a metadata object")
+        .remove("target_directory");
+    fs::write(root.join("workspace-metadata.json"), metadata.to_string())
+        .expect("write metadata without a target directory");
+    assert!(failure(&mut context).contains("did not contain a target directory"));
+
+    metadata["target_directory"] = json!(root.join("target"));
+    let external = metadata["metadata"]["bake"]["test"]["external"].clone();
+    metadata["metadata"]["bake"]["test"]["external"] = json!([{"repository": 1}]);
+    fs::write(root.join("workspace-metadata.json"), metadata.to_string())
+        .expect("write an invalid consumer");
+    assert!(failure(&mut context).contains("repository"));
+    metadata["metadata"]["bake"]["test"]["external"] = external;
+
+    metadata["packages"][0]["metadata"] =
+        json!({"bake": {"test": {"coverage": {"exclude": [{"path": "src/coverage.rs"}]}}}});
+    fs::write(root.join("workspace-metadata.json"), metadata.to_string())
+        .expect("write an invalid exclusion");
+    assert!(failure(&mut context).contains("needs a nonempty reason"));
+    metadata["packages"][0]
+        .as_object_mut()
+        .expect("a package object")
+        .remove("metadata");
+
+    fs::write(root.join("workspace-metadata.json"), metadata.to_string())
+        .expect("restore the target directory");
+    fs::write(
+        &beta_metadata,
+        workspace_metadata(&root.join("external/beta"), vec![], vec![]).to_string(),
+    )
+    .expect("write beta's metadata without packages");
+    let mut hook_context = context_with_hook(root, hook_fails);
+    assert!(failure(&mut hook_context).contains("pre-test hook failed"));
+}
+
+#[cfg(unix)]
+#[test]
+fn external_tests_of_one_repository_check_out_the_repositories_it_patches_in() {
+    let temporary_directory = TemporaryDirectory::new();
+    let root = temporary_directory.path();
+    let environment = Environment::new();
+    let (log, git_log) = consumer_workspace(&environment, root);
+    let mut context = context(root);
+
+    assert_eq!(
+        run_external(&mut context, false, Some("alpha".to_owned())).expect("test alpha"),
+        "External tests passed for 1 downstream repository"
+    );
+    let git_calls = fs::read_to_string(git_log).expect("read Git calls");
+    assert_eq!(git_calls.lines().count(), 2, "{git_calls}");
+    assert!(
+        git_calls.contains("socketry/alpha") && git_calls.contains("socketry/beta"),
+        "{git_calls}"
+    );
+    let alpha =
+        fs::read_to_string(root.join("external/alpha/Cargo.toml")).expect("read alpha's manifest");
+    assert!(alpha.contains("beta = { path = \"../beta\" }"), "{alpha}");
+    // beta is patched in, not tested, so it is neither patched nor updated itself.
+    let beta =
+        fs::read_to_string(root.join("external/beta/Cargo.toml")).expect("read beta's manifest");
+    assert!(!beta.contains("patch"), "{beta}");
+    let cargo_calls = fs::read_to_string(log).expect("read Cargo calls");
+    assert_eq!(cargo_calls.matches("update").count(), 1, "{cargo_calls}");
+    assert_eq!(
+        cargo_calls.matches("test --workspace").count(),
+        1,
+        "{cargo_calls}"
     );
 }

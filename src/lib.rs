@@ -3,8 +3,9 @@
 
 //! Shared test tasks for Rust projects using Bake.
 //!
-//! The crate provides `test`, `test:coverage`, `test:external`, and `test:external:list`. Each test task calls the optional project task `test:before` before running Cargo tests.
+//! The crate provides `test`, `test:coverage`, `test:external`, `test:external:list`, and `test:coverage:consumers`. Each test task calls the optional project task `test:before` before running Cargo tests.
 mod cargo;
+mod consumer_coverage;
 mod coverage;
 mod exclusions;
 mod external;
@@ -156,7 +157,7 @@ fn run_external(
     name: Option<String>,
 ) -> Result<String> {
     let workspace = metadata::read_workspace(context)?;
-    let repositories = external::select(workspace.external_repositories, name.as_deref())?;
+    let repositories = external::select(workspace.external_repositories.clone(), name.as_deref())?;
     if repositories.is_empty() {
         return Ok("No downstream repositories are configured for external tests".to_owned());
     }
@@ -166,14 +167,8 @@ fn run_external(
         ));
     }
 
-    let mut checkouts = Vec::with_capacity(repositories.len());
-    for repository in &repositories {
-        let checkout = external::checkout(context, repository)?;
-        manifest::patch_checkout(&checkout, &workspace.packages)?;
-        cargo::update_in(&checkout)?;
-        external::ensure_local_patches_are_selected(&checkout, &workspace.packages)?;
-        checkouts.push(checkout);
-    }
+    let selected: Vec<_> = repositories.iter().collect();
+    let checkouts = external::prepare(context, &workspace, &selected)?;
 
     run_before_test_hook(context)?;
 
@@ -182,7 +177,7 @@ fn run_external(
         if all_targets {
             arguments.push("--all-targets".to_owned());
         }
-        external::run_cargo(checkout, &arguments)?;
+        external::run_cargo(&checkout.path, &arguments)?;
     }
 
     let repository_count = checkouts.len();
@@ -194,6 +189,54 @@ fn run_external(
     Ok(format!(
         "External tests passed for {repository_count} downstream {repository_label}"
     ))
+}
+
+/// Measure which of this workspace's source regions its own tests cover but no downstream repository's tests reach.
+///
+/// The task runs this workspace's tests under `cargo llvm-cov` with every target and feature, and each configured downstream repository's tests, its consumers, under `cargo llvm-cov --no-rustc-wrapper --dep-coverage` with this workspace's packages patched in, as `test:external` patches them. It then compares their regions exactly, by source span, among the files this workspace's own report measures, and reports the regions consumers' builds contain that no consumer's tests reach, those no consumer build contains at all, and how many regions each consumer reaches. The runs go in parallel, at most `--jobs` at once; each keeps its log and JSON report under the workspace's target directory, in `consumer-coverage/`. A repository's entry chooses its runs' Cargo arguments with `arguments`, names other checkouts to patch in with `patch`, and is left out with `coverage = false`. The task reports and does not gate: it fails only when a run fails.
+#[bake::task(name = "test:coverage:consumers", text)]
+fn run_consumer_coverage(
+    context: &mut Context,
+    #[bake(help = "Run at most this many coverage runs at once; defaults to the number of CPUs.")]
+    jobs: Option<usize>,
+) -> Result<consumer_coverage::ConsumerCoverage> {
+    if jobs == Some(0) {
+        return Err(Error::new("--jobs must be at least 1"));
+    }
+    let metadata = metadata::read_metadata(context)?;
+    let workspace = metadata::parse_workspace(&metadata)?;
+    let consumers: Vec<_> = workspace
+        .external_repositories
+        .iter()
+        .filter(|repository| repository.coverage)
+        .collect();
+    if consumers.is_empty() {
+        return Ok(consumer_coverage::ConsumerCoverage::default());
+    }
+    if workspace.packages.is_empty() {
+        return Err(Error::new(
+            "the current workspace has no crates.io packages to patch into downstream coverage runs",
+        ));
+    }
+    let exclusions = exclusions::parse(&metadata)?;
+    let target_directory = metadata::target_directory(&metadata)?;
+
+    let checkouts = external::prepare(context, &workspace, &consumers)?;
+    run_before_test_hook(context)?;
+
+    let parallelism = jobs.unwrap_or_else(|| {
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+    });
+    consumer_coverage::measure(
+        &consumer_coverage::Measurement {
+            root: context.root(),
+            target_directory: &target_directory,
+            packages: &workspace.packages,
+            checkouts: &checkouts,
+            exclusions: &exclusions,
+        },
+        parallelism,
+    )
 }
 
 #[cfg(test)]

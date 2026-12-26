@@ -2,8 +2,8 @@
 // Copyright, 2026, by Samuel Williams.
 
 use super::{
-    can_skip_documentation_tests, parse_workspace, publishable_to_crates_io,
-    read_external_repositories, read_workspace, required_string,
+    can_skip_documentation_tests, parse_packages, parse_workspace, publishable_to_crates_io,
+    read_external_repositories, read_workspace, required_string, target_directory,
 };
 use crate::test_support::{Environment, TemporaryDirectory};
 use bake::Registry;
@@ -461,4 +461,121 @@ fn preserves_supported_clone_urls_and_requires_nonempty_strings() {
     }
 
     assert!(required_string(&json!({"name": ""}), "name", "entry").is_err());
+}
+
+fn external(entries: Value) -> Value {
+    json!({"metadata": {"bake": {"test": {"external": entries}}}})
+}
+
+#[test]
+fn reads_consumer_coverage_settings_of_external_repositories() {
+    let metadata = external(json!([
+        {"repository": "socketry/plain"},
+        {"repository": "socketry/one-run", "arguments": ["--package", "client"], "patch": ["plain"]},
+        {
+            "repository": "socketry/runs",
+            "arguments": [["--workspace"], [], ["--no-default-features"]],
+            "patch": ["plain", "one-run"],
+            "coverage": true
+        },
+        {"repository": "socketry/left-out", "coverage": false}
+    ]));
+    let repositories = read_external_repositories(&metadata, Path::new("."))
+        .expect("valid consumer coverage settings");
+    let names: Vec<_> = repositories
+        .iter()
+        .map(|repository| repository.name.as_str())
+        .collect();
+    assert_eq!(names, ["left-out", "one-run", "plain", "runs"]);
+
+    let [left_out, one_run, plain, runs] = &repositories[..] else {
+        unreachable!("four repositories were configured");
+    };
+    assert!(!left_out.coverage);
+    assert!(plain.coverage && plain.patch.is_empty() && plain.coverage_runs.is_none());
+    assert_eq!(one_run.patch, ["plain"]);
+    assert_eq!(
+        one_run.coverage_runs,
+        Some(vec![vec!["--package".to_owned(), "client".to_owned()]])
+    );
+    assert_eq!(runs.patch, ["plain", "one-run"]);
+    assert_eq!(
+        runs.coverage_runs,
+        Some(vec![
+            vec!["--workspace".to_owned()],
+            vec![],
+            vec!["--no-default-features".to_owned()]
+        ])
+    );
+}
+
+#[test]
+fn rejects_invalid_consumer_coverage_settings() {
+    let invalid = [
+        (
+            json!([{"repository": "o/a", "patch": "b"}]),
+            "patch must be an array of checkout names",
+        ),
+        (
+            json!([{"repository": "o/a", "patch": [1]}]),
+            "patch must be an array of checkout names",
+        ),
+        (
+            json!([{"repository": "o/a", "patch": ["a"]}]),
+            "names itself in patch",
+        ),
+        (
+            json!([{"repository": "o/a", "patch": ["missing"]}, {"repository": "o/b"}]),
+            "not the checkout name of a configured external repository",
+        ),
+        (
+            json!([{"repository": "o/a", "coverage": "no"}]),
+            "coverage must be a boolean",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": "--workspace"}]),
+            "arguments must be a nonempty array",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": []}]),
+            "arguments must be a nonempty array",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--workspace", ["--all-features"]]}]),
+            "arguments must be a nonempty array",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": [["--workspace", 1]]}]),
+            "arguments must be a nonempty array",
+        ),
+    ];
+    for (entries, expected) in invalid {
+        let error = read_external_repositories(&external(entries), Path::new("."))
+            .expect_err("invalid consumer coverage settings should fail");
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn reads_packages_and_the_target_directory_from_metadata() {
+    let metadata = valid_workspace(Path::new("/workspace"));
+    let names: Vec<_> = parse_packages(&metadata)
+        .expect("valid workspace packages")
+        .into_iter()
+        .map(|package| package.name)
+        .collect();
+    assert_eq!(names, ["allowed", "alpha", "zeta"]);
+    assert!(parse_packages(&json!({})).is_err());
+
+    assert_eq!(
+        target_directory(&json!({"target_directory": "/workspace/target"}))
+            .expect("metadata with a target directory"),
+        PathBuf::from("/workspace/target")
+    );
+    assert!(
+        target_directory(&json!({}))
+            .expect_err("metadata without a target directory should fail")
+            .to_string()
+            .contains("did not contain a target directory")
+    );
 }

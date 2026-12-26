@@ -10,7 +10,7 @@ cargo bake --regenerate
 
 In `bake/Cargo.toml`, prefix the requirement `cargo add` writes with `>=`, an open-ended minimum, so that the task package and the task libraries it links keep resolving to one copy of each. Projects that depend on `base-project` already link `bake-test` through it and do not need to add it.
 
-The package registers `test`, `test:coverage`, `test:external`, and `test:external:list` tasks. `test` runs `cargo test --workspace --locked`; `test:external` runs Cargo tests in the selected downstream repositories without `--locked`, because the lockfiles need to resolve local path patches, and `test:external:list` lists those repositories.
+The package registers `test`, `test:coverage`, `test:external`, `test:external:list`, and `test:coverage:consumers` tasks. `test` runs `cargo test --workspace --locked`; `test:external` runs Cargo tests in the selected downstream repositories without `--locked`, because the lockfiles need to resolve local path patches, and `test:external:list` lists those repositories; `test:coverage:consumers` reports which of this workspace's code its own tests cover but no downstream repository's tests reach.
 
 ## Coverage
 
@@ -89,7 +89,7 @@ The coverage task runs documentation tests but does not include them in the cove
 
 ## Before-test hook
 
-The `test`, `test:coverage`, and `test:external` tasks call the optional project task `test:before` once before running tests. Use it for resources that need to be prepared for either local or downstream tests, such as downloading fixtures or generating assets:
+The `test`, `test:coverage`, `test:external`, and `test:coverage:consumers` tasks call the optional project task `test:before` once before running tests. Use it for resources that need to be prepared for either local or downstream tests, such as downloading fixtures or generating assets:
 
 ```rust,ignore
 #[bake::task(name = "test:before")]
@@ -103,7 +103,7 @@ fn before_test(context: &mut bake::Context) -> bake::Result<()> {
 }
 ```
 
-The hook is optional. If it is not registered, the test tasks continue without calling it. External checkout and patch preparation happens before the hook; the hook runs once before Cargo tests begin. If no downstream repositories are configured, `test:external` returns a message without running the hook.
+The hook is optional. If it is not registered, the test tasks continue without calling it. External checkout and patch preparation happens before the hook; the hook runs once before Cargo tests begin. If no downstream repositories are configured, `test:external` and `test:coverage:consumers` return a message without running the hook.
 
 ## External repositories
 
@@ -124,6 +124,57 @@ The task clones each repository into `external/<name>/` on first use. It keeps e
 The task adds this workspace's crates.io-publishable packages to the cloned repository's `[patch.crates-io]` table, using relative paths back to the local workspace. Existing unrelated manifest content is preserved, and the same patches are not inserted a second time. If a conflicting patch already exists, the task stops and asks you to resolve that entry. The patch remains in the checkout so you can enter it and run `cargo test --workspace` manually to investigate a failure. Add `/external/` to the consumer repository's `.gitignore`, as this repository does.
 
 Cargo still checks the downstream dependency's version requirement. If the local workspace version does not satisfy it, update that requirement in the checkout before rerunning external tests. The task checks Cargo's resolved dependency graph and stops if a downstream dependency silently resolves to the registry version instead of the local patch.
+
+### Downstream repositories that depend on each other
+
+When one downstream repository depends on another configured one, name the other's checkout in `patch`, so that both resolve to the checkouts and to this workspace rather than one to the registry:
+
+```toml
+[[workspace.metadata.bake.test.external]]
+repository = "https://github.com/socketry/downstream-runtime"
+
+[[workspace.metadata.bake.test.external]]
+repository = "https://github.com/socketry/downstream-application"
+patch = ["downstream-runtime"]
+```
+
+The task checks out the named repositories too, and patches the repository with their crates.io-publishable packages as well as this workspace's. Every name must be the checkout name of another configured repository, and no two of the patched packages may share a name. A repository named in `patch` is not patched itself unless it is also tested: Cargo applies a workspace's patches only where it is the root, so the patching repository's table covers the whole graph. `test:external --name` checks out the repositories the selected one names in `patch` as well, so a repository tested in a job of its own still resolves them, and `test:external:list` lists every configured repository, including those with `coverage = false`.
+
+## Consumer coverage
+
+`test:coverage` shows which code this workspace's tests run. `test:coverage:consumers` shows which of that code the configured downstream repositories', the consumers', tests also run, and so which code only this workspace's own tests reach: interface nothing downstream uses yet, branches only an unusual caller takes, or code no caller needs any more. It reports and does not gate; deciding what to do with each item is a review, not a check.
+
+```sh
+cargo bake test:coverage:consumers
+cargo bake test:coverage:consumers --jobs 2
+cargo bake test:coverage:consumers :: output:json
+```
+
+The task checks out and patches the downstream repositories as `test:external` does, calls `test:before`, then runs this workspace's tests under `cargo llvm-cov --workspace --locked --all-targets --all-features` and each consumer's under `cargo llvm-cov --no-rustc-wrapper --dep-coverage <this workspace's packages>`, so that this workspace's code is instrumented wherever a consumer's build contains it, including generic and inline code instantiated in another crate. It requires cargo-llvm-cov 0.7.0 or newer. The runs go in parallel, at most `--jobs` at once, by default the number of CPUs; each consumer builds in its own target directory, under `<target>/consumer-coverage/consumers/<name>/target/`, beside its JSON reports and a `cargo.log` of its output. The first build of each consumer takes as long as building it from scratch, and its target directory is kept for the next run. A run that fails fails the task, naming its log and repeating its last lines, after every other run has finished.
+
+The comparison is by source region, among the files this workspace's own report measures, with `test:coverage`'s rules: regions inside `unreachable!()` and files in `[[package.metadata.bake.test.coverage.exclude]]` are left out, and a region counts as reached when any instantiation of it runs. The report lists:
+
+- the regions of every consumer's build that this workspace's tests cover but no consumer's tests reach, by item: a function with its closures and the generic arguments of its type and itself folded in, at its source file and first line, with `all N regions` or the spans of those that are unreached;
+- those that no run covers at all, which `test:coverage` would also report;
+- how many regions consumers reach that this workspace's own tests do not cover;
+- the code that no consumer's build contains, such as tests, `#[cfg(test)]` code, and code behind features no consumer enables, as whole files and as items in other files;
+- for each consumer, how many regions its build contains and how many its tests reach.
+
+An item keeps its trait's arguments, as in `<Buffer as From<&str>>::from`, since they usually tell distinct impls apart; for a generic impl, such as `PartialEq<[u8; N]>`, the item is named after its shortest instantiation. `:: output:json` gives the same report as data. Documentation tests are not counted, as in `test:coverage`.
+
+Each consumer runs `--workspace --all-targets --all-features` unless its entry sets `arguments`, the Cargo arguments of one run, or a list of them for several runs whose regions are combined. Set `coverage = false` to leave a repository out of the task while `test:external` still tests it:
+
+```toml
+[[workspace.metadata.bake.test.external]]
+repository = "https://github.com/socketry/downstream-application"
+arguments = [["--workspace", "--all-targets"], ["--package", "client", "--no-default-features"]]
+
+[[workspace.metadata.bake.test.external]]
+repository = "https://github.com/socketry/downstream-benchmarks"
+coverage = false
+```
+
+An item a consumer's tests do not reach may still be used: by a consumer that is not configured, by code a consumer's tests do not run, or by a test that is not a target of the consumer's runs. Treat the list as a set of questions, and check each item before removing or changing it.
 
 ## Canonical GitHub workflows
 

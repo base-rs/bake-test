@@ -14,6 +14,9 @@ fn repository(name: &str, url: &str) -> ExternalRepository {
         repository: url.to_owned(),
         branch: "main".to_owned(),
         name: name.to_owned(),
+        patch: Vec::new(),
+        coverage: true,
+        coverage_runs: None,
     }
 }
 
