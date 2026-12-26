@@ -284,7 +284,7 @@ const EXTERNAL_KEYS: [&str; 6] = [
 ];
 
 /// The cargo-llvm-cov flags that `test:coverage:consumers` sets itself, or that would stop a run from testing and writing the full JSON report it reads.
-const RESERVED_ARGUMENTS: [&str; 17] = [
+const RESERVED_ARGUMENTS: [&str; 19] = [
     "--no-run",
     "--no-report",
     "--summary-only",
@@ -302,28 +302,59 @@ const RESERVED_ARGUMENTS: [&str; 17] = [
     "--no-rustc-wrapper",
     "--ignore-filename-regex",
     "--remap-path-prefix",
+    // Keeps the profiles of earlier runs, in the consumer's kept target directory.
+    "--no-clean",
+    // Overrides the consumer's own target directory.
+    "--target-dir",
 ];
 
 /// Prefixes of cargo-llvm-cov's coverage thresholds, which would let a consumer's coverage fail the task, which only reports.
 const RESERVED_PREFIXES: [&str; 2] = ["--fail-under-", "--fail-uncovered-"];
 
-/// The cargo-llvm-cov subcommands that do not run tests, and so would report profiles left by an earlier run.
+/// The cargo-llvm-cov subcommands that do not run tests, and so would report profiles left by an earlier run. cargo-llvm-cov reads the first value that is not an option's as its subcommand, wherever it is.
 const RESERVED_SUBCOMMANDS: [&str; 4] = ["report", "clean", "show-env", "nextest-archive"];
+
+/// The cargo-llvm-cov options whose value is the next argument, when not given with `=`.
+const VALUE_OPTIONS: [&str; 22] = [
+    "-p",
+    "--package",
+    "--exclude",
+    "--exclude-from-test",
+    "--exclude-from-report",
+    "-F",
+    "--features",
+    "--target",
+    "--profile",
+    "--cargo-profile",
+    "--manifest-path",
+    "-j",
+    "--jobs",
+    "--color",
+    "--bin",
+    "--example",
+    "--test",
+    "--bench",
+    "--failure-mode",
+    "-Z",
+    "--config",
+    "--target-dir",
+];
 
 /// One run for an array of strings, and one run for each array in an array of arrays of strings.
 fn read_coverage_runs(entry: &Value) -> Result<Option<Vec<Vec<String>>>> {
     let runs = read_coverage_arguments(entry)?;
     for run in runs.iter().flatten() {
-        if let Some(subcommand) = run
-            .first()
-            .filter(|first| RESERVED_SUBCOMMANDS.contains(&first.as_str()))
-        {
-            return Err(Error::new(format!(
-                "Cargo metadata external test arguments cannot start with the cargo llvm-cov subcommand {subcommand}: test:coverage:consumers needs every run to run the tests"
-            )));
-        }
-        let options = run.iter().take_while(|argument| *argument != "--");
-        for argument in options {
+        let options: Vec<_> = run
+            .iter()
+            .take_while(|argument| *argument != "--")
+            .collect();
+        for (index, argument) in options.iter().enumerate() {
+            let value = index > 0 && VALUE_OPTIONS.contains(&options[index - 1].as_str());
+            if !value && RESERVED_SUBCOMMANDS.contains(&argument.as_str()) {
+                return Err(Error::new(format!(
+                    "Cargo metadata external test arguments cannot name the cargo llvm-cov subcommand {argument}: test:coverage:consumers needs every run to run the tests"
+                )));
+            }
             let flag = argument.split('=').next().unwrap_or(argument);
             if RESERVED_PREFIXES
                 .iter()

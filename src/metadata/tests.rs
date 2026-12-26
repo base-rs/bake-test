@@ -524,6 +524,20 @@ fn accepts_reserved_flags_after_the_test_binaries_separator() {
             "--json".to_owned()
         ]])
     );
+
+    // An option's value may share a subcommand's name.
+    let repositories = read_external_repositories(
+        &external(json!([{"repository": "o/a", "arguments": ["nextest", "--package", "report", "--test", "clean"]}])),
+        Path::new("."),
+    )
+    .expect("a package and a test named like subcommands");
+    assert_eq!(
+        repositories[0]
+            .coverage_runs
+            .as_ref()
+            .map(|runs| runs[0].len()),
+        Some(5)
+    );
 }
 
 #[test]
@@ -591,7 +605,19 @@ fn rejects_invalid_consumer_coverage_settings() {
         ),
         (
             json!([{"repository": "o/a", "arguments": [["--lib"], ["report"]]}]),
-            "cannot start with the cargo llvm-cov subcommand report",
+            "cannot name the cargo llvm-cov subcommand report",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--release", "show-env"]}]),
+            "cannot name the cargo llvm-cov subcommand show-env",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--no-clean"]}]),
+            "arguments cannot include --no-clean",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--target-dir", "shared"]}]),
+            "arguments cannot include --target-dir",
         ),
     ];
     for (entries, expected) in invalid {
