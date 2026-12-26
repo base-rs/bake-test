@@ -45,26 +45,23 @@ pub(crate) struct Checkout<'a> {
     pub path: PathBuf,
 }
 
-/// Check out `selected`, with the repositories they name in `patch`, then patch each selected checkout with this workspace's packages and those of the checkouts it names, update its lockfile, and check that the patches are selected.
+/// Check out `selected`, with the repositories they name in `patch`, and those name, then patch each selected checkout with this workspace's packages and those of every checkout it reaches so, update its lockfile, and check that the patches are selected.
 ///
-/// Repositories named only in another's `patch` are checked out, to be patched in, but not patched or updated themselves: Cargo applies a workspace's patches only where it is the root.
+/// Repositories reached only through `patch` are checked out, to be patched in, but not patched or updated themselves: Cargo applies a workspace's patches only where it is the root, so the selected checkout's table must cover its whole graph.
 pub(crate) fn prepare<'a>(
     context: &bake::Context,
     workspace: &Workspace,
     selected: &[&'a ExternalRepository],
 ) -> Result<Vec<Checkout<'a>>> {
-    let mut needed: Vec<&str> = Vec::new();
-    let mut pending: Vec<&str> = selected
+    let reached: Vec<Vec<&str>> = selected
+        .iter()
+        .map(|repository| reachable(workspace, repository))
+        .collect();
+    let needed: Vec<&str> = selected
         .iter()
         .map(|repository| repository.name.as_str())
+        .chain(reached.iter().flatten().copied())
         .collect();
-    while let Some(name) = pending.pop() {
-        if needed.contains(&name) {
-            continue;
-        }
-        needed.push(name);
-        pending.extend(configured(workspace, name).patch.iter().map(String::as_str));
-    }
 
     let mut paths = std::collections::HashMap::new();
     for repository in &workspace.external_repositories {
@@ -74,14 +71,14 @@ pub(crate) fn prepare<'a>(
     }
 
     let mut checkouts = Vec::with_capacity(selected.len());
-    for repository in selected {
+    for (repository, reached) in selected.iter().zip(&reached) {
         let path = paths[repository.name.as_str()].clone();
         let mut packages = workspace.packages.clone();
-        for name in &repository.patch {
-            for package in metadata::parse_packages(&read_metadata(&paths[name.as_str()])?)? {
+        for name in reached {
+            for package in metadata::parse_packages(&read_metadata(&paths[name])?)? {
                 if packages.iter().any(|other| other.name == package.name) {
                     return Err(Error::new(format!(
-                        "external repository {:?} names {name:?} in patch, but this workspace or another checkout it names also publishes a package named {:?}",
+                        "external repository {:?} patches in {name:?}, but this workspace or another checkout it patches in also publishes a package named {:?}",
                         repository.name, package.name
                     )));
                 }
@@ -94,6 +91,22 @@ pub(crate) fn prepare<'a>(
         checkouts.push(Checkout { repository, path });
     }
     Ok(checkouts)
+}
+
+/// The checkout names `repository` reaches through `patch`, directly or through the repositories it names, in the order they are first reached, without itself.
+fn reachable<'a>(workspace: &'a Workspace, repository: &ExternalRepository) -> Vec<&'a str> {
+    let mut reached: Vec<&str> = Vec::new();
+    let mut pending: Vec<&str> = repository.patch.iter().map(String::as_str).collect();
+    pending.reverse();
+    while let Some(name) = pending.pop() {
+        if name == repository.name || reached.contains(&name) {
+            continue;
+        }
+        let configured = configured(workspace, name);
+        reached.push(configured.name.as_str());
+        pending.extend(configured.patch.iter().rev().map(String::as_str));
+    }
+    reached
 }
 
 fn configured<'a>(workspace: &'a Workspace, name: &str) -> &'a ExternalRepository {
@@ -239,9 +252,14 @@ pub(crate) fn ensure_local_patches_are_selected(
                 && package_id != expected_package.package_identifier.as_str()
             {
                 return Err(Error::new(format!(
-                    "downstream dependency {name:?} did not resolve to this workspace's local package {} v{}; update the dependency requirement in {} to accept the local package version",
+                    "downstream dependency {name:?} did not resolve to the local package {} v{} at {}; update the dependency requirement in {} to accept the local package version",
                     expected_package.name,
                     expected_package.version,
+                    expected_package
+                        .manifest_path
+                        .parent()
+                        .unwrap_or(&expected_package.manifest_path)
+                        .display(),
                     checkout.display()
                 )));
             }

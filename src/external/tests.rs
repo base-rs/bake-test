@@ -225,7 +225,7 @@ fn validates_that_downstream_dependencies_select_local_packages() {
         ensure_local_patches_are_selected(&checkout, std::slice::from_ref(&local_package))
             .expect_err("registry package must not satisfy the local patch")
             .to_string()
-            .contains("did not resolve to this workspace's local package")
+            .contains("did not resolve to the local package")
     );
 
     fs::write(&metadata, "not JSON").expect("write malformed metadata");

@@ -281,6 +281,10 @@ fn names_items_without_hashes_generic_arguments_or_closures() {
         ),
         ("fixture::broken::{closure#0", "fixture::broken"),
         ("fixture as other", "fixture as other"),
+        (
+            "_ZN7fixture3run28_$u7b$$u7b$closure$u7d$$u7d$17h0123456789abcdefE",
+            "fixture::run",
+        ),
         ("fixture::Vec<Vec<u8>>::len", "fixture::Vec::len"),
         (
             "<fixture::Layer<&fixture::Layer<u8>> as fixture::Provider>::allocate",

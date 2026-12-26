@@ -127,11 +127,15 @@ fn jobs(measurement: &Measurement<'_>, output: &Path) -> Vec<Job> {
             .into_iter()
             .map(|mut arguments| {
                 // Every crate in the graph is instrumented, so that this workspace's generic and inline code counts wherever it is code-generated, even inside a dependency of the consumer's that the default wrapper would leave uninstrumented.
-                arguments.extend([
-                    "--no-rustc-wrapper".to_owned(),
-                    "--dep-coverage".to_owned(),
-                    packages.clone(),
-                ]);
+                let separator = separator(&arguments);
+                arguments.splice(
+                    separator..separator,
+                    [
+                        "--no-rustc-wrapper".to_owned(),
+                        "--dep-coverage".to_owned(),
+                        packages.clone(),
+                    ],
+                );
                 arguments
             })
             .collect();
@@ -145,6 +149,21 @@ fn jobs(measurement: &Measurement<'_>, output: &Path) -> Vec<Job> {
     }
     jobs
 }
+
+/// Where the arguments for the test binaries begin: at the first `--`, or at the end. The task's own flags go before it, so that `cargo llvm-cov` reads them.
+fn separator(arguments: &[String]) -> usize {
+    arguments
+        .iter()
+        .position(|argument| argument == "--")
+        .unwrap_or(arguments.len())
+}
+
+/// The environment that would override a consumer's own target directory or profile files, and so let parallel runs remove or overwrite each other's profiles.
+const SHARED_DIRECTORY_VARIABLES: [&str; 3] = [
+    "CARGO_LLVM_COV_TARGET_DIR",
+    "CARGO_LLVM_COV_BUILD_DIR",
+    "LLVM_PROFILE_FILE",
+];
 
 fn canonical(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or(path.to_owned())
@@ -197,6 +216,8 @@ fn run_job(
     let mut regions = Regions::default();
     for (index, arguments) in job.runs.iter().enumerate() {
         let report = job.output.join(format!("coverage-{}.json", index + 1));
+        // A report left by an earlier run would otherwise be read if this one wrote none.
+        let _ = fs::remove_file(&report);
         let (stdout, stderr) = File::options()
             .create(true)
             .append(true)
@@ -209,18 +230,26 @@ fn run_job(
                     log_path.display()
                 ))
             })?;
+        let separator = separator(arguments);
         let mut command = Command::new(cargo::executable());
         command
             .current_dir(&job.directory)
             .arg("llvm-cov")
-            .args(arguments)
+            .args(&arguments[..separator])
             .arg("--json")
             .arg("--output-path")
             .arg(&report)
+            .args(&arguments[separator..])
             .stdout(stdout)
             .stderr(stderr);
         if let Some(target_directory) = &job.target_directory {
-            command.env("CARGO_TARGET_DIR", target_directory);
+            // Cargo's build directory defaults to the target directory, unless `build.build-dir` names a shared one.
+            command
+                .env("CARGO_TARGET_DIR", target_directory)
+                .env("CARGO_BUILD_BUILD_DIR", target_directory);
+            for variable in SHARED_DIRECTORY_VARIABLES {
+                command.env_remove(variable);
+            }
         }
 
         let description = format!("cargo llvm-cov {}", arguments.join(" "));
@@ -249,6 +278,13 @@ fn run_job(
             job.name,
             started.elapsed().as_secs()
         );
+        if !report.is_file() {
+            return Err(Error::new(format!(
+                "{}: {description} wrote no report to {}; a consumer's arguments must leave cargo llvm-cov to write its JSON report",
+                job.name,
+                report.display()
+            )));
+        }
 
         let _reading = reading.lock().unwrap_or_else(PoisonError::into_inner);
         regions.merge(report::read(&report, &job.directory, include)?);

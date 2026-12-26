@@ -205,13 +205,19 @@ fn run_consumer_coverage(
     }
     let metadata = metadata::read_metadata(context)?;
     let workspace = metadata::parse_workspace(&metadata)?;
-    let consumers: Vec<_> = workspace
+    let (consumers, left_out): (Vec<_>, Vec<_>) = workspace
         .external_repositories
         .iter()
-        .filter(|repository| repository.coverage)
+        .partition(|repository| repository.coverage);
+    let left_out: Vec<_> = left_out
+        .into_iter()
+        .map(|repository| repository.name.clone())
         .collect();
     if consumers.is_empty() {
-        return Ok(consumer_coverage::ConsumerCoverage::default());
+        return Ok(consumer_coverage::ConsumerCoverage {
+            left_out,
+            ..Default::default()
+        });
     }
     if workspace.packages.is_empty() {
         return Err(Error::new(
@@ -227,7 +233,7 @@ fn run_consumer_coverage(
     let parallelism = jobs.unwrap_or_else(|| {
         std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
     });
-    consumer_coverage::measure(
+    let mut coverage = consumer_coverage::measure(
         &consumer_coverage::Measurement {
             root: context.root(),
             target_directory: &target_directory,
@@ -236,7 +242,9 @@ fn run_consumer_coverage(
             exclusions: &exclusions,
         },
         parallelism,
-    )
+    )?;
+    coverage.left_out = left_out;
+    Ok(coverage)
 }
 
 #[cfg(test)]

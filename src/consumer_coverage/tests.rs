@@ -71,6 +71,10 @@ impl Fixture {
         environment.set("BAKE_TEST_FIXTURES", base.join("fixtures"));
         environment.remove("BAKE_TEST_FAIL_ON");
         environment.remove("CARGO_TARGET_DIR");
+        environment.remove("CARGO_BUILD_BUILD_DIR");
+        // A shared cargo-llvm-cov target directory, which consumers' runs must not inherit.
+        environment.set("CARGO_LLVM_COV_TARGET_DIR", base.join("shared"));
+        environment.set("LLVM_PROFILE_FILE", base.join("shared/%p.profraw"));
 
         let fixture = Self {
             target: root.join("target"),
@@ -167,7 +171,7 @@ fn runs_each_workspace_in_its_own_target_directory_and_compares_them() {
         repository("alpha", None),
         repository(
             "beta",
-            runs(&[&["--lib"], &["--tests", "--no-default-features"]]),
+            runs(&[&["--lib"], &["--tests", "--", "--test-threads=1"]]),
         ),
     ];
     let coverage = fixture
@@ -203,7 +207,7 @@ fn runs_each_workspace_in_its_own_target_directory_and_compares_them() {
                 report("consumers/beta/coverage-1.json")
             ),
             format!(
-                "llvm-cov --tests --no-default-features --no-rustc-wrapper --dep-coverage library --json --output-path {}",
+                "llvm-cov --tests --no-rustc-wrapper --dep-coverage library --json --output-path {} -- --test-threads=1",
                 report("consumers/beta/coverage-2.json")
             ),
             format!(
@@ -219,13 +223,18 @@ fn runs_each_workspace_in_its_own_target_directory_and_compares_them() {
     let targets = fs::read_to_string(&fixture.target_log).expect("read the target directories");
     let mut targets: Vec<_> = targets.lines().collect();
     targets.sort_unstable();
+    let shared = fixture.base().join("shared").display().to_string();
+    let consumer = |name: &str| {
+        let target = report(&format!("consumers/{name}/target"));
+        format!("{name} {target} {target} none")
+    };
     assert_eq!(
         targets,
         [
-            format!("alpha {}", report("consumers/alpha/target")),
-            format!("beta {}", report("consumers/beta/target")),
-            format!("beta {}", report("consumers/beta/target")),
-            "workspace none".to_owned(),
+            consumer("alpha"),
+            consumer("beta"),
+            consumer("beta"),
+            format!("workspace none none {shared}"),
         ]
     );
     assert!(output.join("consumers/alpha/cargo.log").is_file());
@@ -306,6 +315,15 @@ fn reports_runs_it_cannot_start_or_read() {
 
     fs::remove_dir(fixture.base().join("alpha")).expect("remove alpha's checkout");
     assert!(measure(&[repository("alpha", None)]).contains("alpha: could not run cargo llvm-cov"));
+
+    fs::create_dir_all(fixture.base().join("alpha")).expect("restore alpha's checkout");
+    fs::create_dir_all(output.join("consumers/alpha")).expect("create alpha's output");
+    fs::write(output.join("consumers/alpha/coverage-1.json"), "{}").expect("leave a stale report");
+    fixture.fixture("alpha", "no-report", "");
+    assert!(
+        measure(&[repository("alpha", None)])
+            .contains("alpha: cargo llvm-cov --workspace --all-targets --all-features --no-rustc-wrapper --dep-coverage library wrote no report to")
+    );
 
     fixture.fixture("workspace", "coverage.json", "{}");
     assert!(measure(&[]).contains("invalid cargo-llvm-cov JSON report"));

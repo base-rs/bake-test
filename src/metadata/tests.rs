@@ -525,6 +525,10 @@ fn rejects_invalid_consumer_coverage_settings() {
             "names itself in patch",
         ),
         (
+            json!([{"repository": "o/a", "patch": ["b", "b"]}, {"repository": "o/b"}]),
+            "names \"b\" in patch more than once",
+        ),
+        (
             json!([{"repository": "o/a", "patch": ["missing"]}, {"repository": "o/b"}]),
             "not the checkout name of a configured external repository",
         ),

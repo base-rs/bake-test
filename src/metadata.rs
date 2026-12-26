@@ -218,6 +218,18 @@ pub(crate) fn read_external_repositories(
                     repository.name
                 )));
             }
+            if repository
+                .patch
+                .iter()
+                .filter(|other| *other == name)
+                .count()
+                > 1
+            {
+                return Err(Error::new(format!(
+                    "external repository {:?} names {name:?} in patch more than once",
+                    repository.name
+                )));
+            }
             if !repositories.iter().any(|other| other.name == *name) {
                 return Err(Error::new(format!(
                     "external repository {:?} names {name:?} in patch, which is not the checkout name of a configured external repository",

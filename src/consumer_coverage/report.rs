@@ -74,7 +74,7 @@ impl<'de> Visitor<'de> for ExportRegionVisitor {
 /// What the runs of one workspace report about this workspace's source regions.
 #[derive(Debug, Default)]
 pub(crate) struct Regions {
-    /// The source files the reports measure, which only this workspace's own report lists.
+    /// The source files the reports list. A consumer's report, made with `--dep-coverage`, lists none, so the comparison measures the files this workspace's own report lists.
     files: HashSet<PathBuf>,
     regions: HashMap<SourceRegion, RegionState>,
 }
@@ -234,6 +234,8 @@ pub(crate) fn item_name(symbol: &str) -> String {
             *trait_begun = true;
         }
     }
+    // Legacy symbols name a closure `{{closure}}`; v0 symbols, `{closure#N}`.
+    name = name.replace("::{{closure}}", "");
     while let Some(start) = name.find("::{closure#") {
         let end = name[start..]
             .find('}')
@@ -262,6 +264,8 @@ pub(crate) struct ConsumerCoverage {
     pub not_built: NotBuilt,
     /// The directory holding every run's log and JSON report.
     pub reports: PathBuf,
+    /// The configured downstream repositories that set `coverage = false`, and so were not measured.
+    pub left_out: Vec<String>,
 }
 
 /// One consumer's share of the library regions.
@@ -498,8 +502,16 @@ fn sorted_spans(mut regions: Vec<&SourceRegion>) -> Vec<Span> {
 impl fmt::Display for ConsumerCoverage {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.consumers.is_empty() {
-            return formatter
-                .write_str("No downstream repositories are configured for consumer coverage");
+            return if self.left_out.is_empty() {
+                formatter
+                    .write_str("No downstream repositories are configured for consumer coverage")
+            } else {
+                write!(
+                    formatter,
+                    "No downstream repositories are measured for consumer coverage: every configured one sets coverage = false ({})",
+                    self.left_out.join(", ")
+                )
+            };
         }
         let mut lines = vec![format!(
             "Consumer coverage of {} that consumers' builds contain: this workspace's tests cover {}, and consumers' tests reach {}.",
@@ -515,6 +527,12 @@ impl fmt::Display for ConsumerCoverage {
                 count(consumer.built_regions, "region")
             )
         }));
+        if !self.left_out.is_empty() {
+            lines.push(format!(
+                "  Left out with coverage = false: {}",
+                self.left_out.join(", ")
+            ));
+        }
         item_lines(
             &mut lines,
             "Covered by this workspace's tests but reached by no consumer",

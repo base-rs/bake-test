@@ -54,6 +54,10 @@ impl Environment {
             "PATH",
             "TMPDIR",
             "CARGO_TARGET_DIR",
+            "CARGO_BUILD_BUILD_DIR",
+            "CARGO_LLVM_COV_TARGET_DIR",
+            "CARGO_LLVM_COV_BUILD_DIR",
+            "LLVM_PROFILE_FILE",
             "BAKE_TEST_CARGO_LOG",
             "BAKE_TEST_TARGET_LOG",
             "BAKE_TEST_FIXTURES",
@@ -144,11 +148,14 @@ if [ -n "$BAKE_TEST_FAIL_ON" ] && [ "$1" = "$BAKE_TEST_FAIL_ON" ]; then
 fi
 if [ "$1" = "llvm-cov" ]; then
 	if [ -n "$BAKE_TEST_TARGET_LOG" ]; then
-		printf '%s %s\n' "${PWD##*/}" "${CARGO_TARGET_DIR:-none}" >> "$BAKE_TEST_TARGET_LOG"
+		printf '%s %s %s %s\n' "${PWD##*/}" "${CARGO_TARGET_DIR:-none}" "${CARGO_BUILD_BUILD_DIR:-none}" "${CARGO_LLVM_COV_TARGET_DIR:-none}" >> "$BAKE_TEST_TARGET_LOG"
 	fi
 	if [ -f "$fixtures/fail" ]; then
 		echo "fake llvm-cov failure in ${PWD##*/}"
 		exit 13
+	fi
+	if [ -f "$fixtures/no-report" ]; then
+		exit 0
 	fi
 	report="$BAKE_TEST_COVERAGE_REPORT"
 	if [ -f "$fixtures/coverage.json" ]; then
