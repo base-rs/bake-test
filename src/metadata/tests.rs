@@ -658,7 +658,7 @@ fn rejects_invalid_consumer_coverage_settings() {
         ),
         (
             json!([{"repository": "o/a", "arguments": ["--lib", "--package"]}]),
-            "Cargo metadata external test entry \"a\": arguments leave \"--package\" without a value; give it one, not empty and not starting with `-`, in the next argument before any `--` or after `=`",
+            "Cargo metadata external test entry \"a\": arguments leave \"--package\" without a value; give it one, not empty and not starting with `-` or `@`, in the next argument before any `--` or after `=`",
         ),
         (
             json!([{"repository": "o/a", "arguments": ["--package", "--", "client"]}]),
@@ -683,6 +683,10 @@ fn rejects_invalid_consumer_coverage_settings() {
         (
             json!([{"repository": "o/a", "arguments": ["--features=-x"]}]),
             "arguments leave \"--features\" without a value",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--profile", "@arguments"]}]),
+            "arguments leave \"--profile\" without a value",
         ),
         (
             json!([{"repository": "o/a", "arguments": [["--lib"], ["-p", "app@0.5"]]}]),

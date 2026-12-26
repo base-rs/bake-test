@@ -365,9 +365,10 @@ fn read_coverage_runs(entry: &Value, name: &str) -> Result<Option<Vec<Vec<String
                 _ => return Err(refused(&error, argument)),
             };
             if let Some(value) = value {
-                if value.is_empty() || value.starts_with('-') {
+                // cargo-llvm-cov 0.9.2 reads `@file` arguments as files of further arguments, which the allowlist would not see.
+                if value.is_empty() || value.starts_with(['-', '@']) {
                     return Err(error(format!(
-                        "leave {option:?} without a value; give it one, not empty and not starting with `-`, in the next argument before any `--` or after `=`"
+                        "leave {option:?} without a value; give it one, not empty and not starting with `-` or `@`, in the next argument before any `--` or after `=`"
                     )));
                 }
                 // A pattern matches only package names, which cannot hold these characters either.
