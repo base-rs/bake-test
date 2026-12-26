@@ -264,15 +264,17 @@ fn repository_name(repository: &str) -> Result<String> {
 }
 
 fn validate_checkout_name(name: &str) -> Result<()> {
+    // A leading hyphen would read as an option in `test:external --name NAME`.
     if name.is_empty()
         || name == "."
         || name == ".."
+        || name.starts_with('-')
         || !name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
     {
         return Err(Error::new(
-            "external checkout names may contain only letters, numbers, dots, underscores, and hyphens",
+            "external checkout names may contain only letters, numbers, dots, underscores, and hyphens, and cannot start with a hyphen",
         ));
     }
     Ok(())

@@ -46,6 +46,8 @@ repository = "https://github.com/socketry/downstream-project"
 branch = "main"
 ```
 
+`cargo bake test:external --name NAME` tests only the repository with that checkout name: its `name` in the metadata, or else the last segment of its repository URL. `cargo bake test:external:list` prints the checkout names as a JSON array on one line, so that CI can test each repository in a job of its own.
+
 See the [Rust Testing guide](context/testing.md) for the `test:before` hook, checkout reuse, Cargo patching, and canonical GitHub Actions workflows.
 
 ## Releasing

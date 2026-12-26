@@ -3,8 +3,7 @@
 
 //! Shared test tasks for Rust projects using Bake.
 //!
-//! The crate provides `test`, `test:coverage`, and `test:external`. Each task
-//! calls the optional project task `test:before` before running Cargo tests.
+//! The crate provides `test`, `test:coverage`, `test:external`, and `test:external:list`. Each test task calls the optional project task `test:before` before running Cargo tests.
 mod cargo;
 mod coverage;
 mod exclusions;
@@ -15,7 +14,7 @@ mod metadata;
 #[path = "tests/support.rs"]
 mod test_support;
 
-use bake::{Context, Error, Result};
+use bake::{Context, Error, Result, Value};
 
 fn run_before_test_hook(context: &mut Context) -> Result<()> {
     context.call_if_registered("test:before", &[])?;
@@ -128,14 +127,37 @@ fn append_package_arguments(arguments: &mut Vec<String>, package: Option<&str>) 
     }
 }
 
+/// List the checkout names of the configured downstream repositories, as a JSON array.
+///
+/// A repository's checkout name is its `name` in the metadata, or else the last segment of its repository URL; it is also its directory under `external/`, and `test:external --name` selects the repository by it. The names are sorted. The result's text form is the array as compact JSON on one line, such as `["alpha","beta"]`, or `[]` when no repositories are configured, so that a CI step can write it to `$GITHUB_OUTPUT` and expand a matrix from it with `fromJSON`. The task writes nothing else to stdout and does not call the `test:before` hook.
+#[bake::task(name = "test:external:list", text)]
+fn list_external(context: &mut Context) -> Result<Value> {
+    let workspace = metadata::read_workspace(context)?;
+    // `Value`'s `Display` is compact JSON, which is the text form.
+    Ok(Value::Array(
+        workspace
+            .external_repositories
+            .into_iter()
+            .map(|repository| Value::String(repository.name))
+            .collect(),
+    ))
+}
+
 /// Test configured downstream repositories against this workspace's local packages.
+///
+/// With `--name`, only the repository with that checkout name is tested, as `test:external:list` lists it; a name that is not configured fails before any checkout. Without it, every configured repository is tested in turn.
 #[bake::task(name = "test:external")]
 fn run_external(
     context: &mut Context,
     #[bake(named, default = false, help = "Also test examples and benchmarks.")] all_targets: bool,
+    #[bake(
+        help = "Test only the repository with this checkout name, as test:external:list lists it."
+    )]
+    name: Option<String>,
 ) -> Result<String> {
     let workspace = metadata::read_workspace(context)?;
-    if workspace.external_repositories.is_empty() {
+    let repositories = external::select(workspace.external_repositories, name.as_deref())?;
+    if repositories.is_empty() {
         return Ok("No downstream repositories are configured for external tests".to_owned());
     }
     if workspace.packages.is_empty() {
@@ -144,8 +166,8 @@ fn run_external(
         ));
     }
 
-    let mut checkouts = Vec::with_capacity(workspace.external_repositories.len());
-    for repository in &workspace.external_repositories {
+    let mut checkouts = Vec::with_capacity(repositories.len());
+    for repository in &repositories {
         let checkout = external::checkout(context, repository)?;
         manifest::patch_checkout(&checkout, &workspace.packages)?;
         cargo::update_in(&checkout)?;
