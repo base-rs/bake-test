@@ -345,12 +345,15 @@ fn read_coverage_runs(entry: &Value, name: &str) -> Result<Option<Vec<Vec<String
         let mut options = run.iter().take_while(|argument| *argument != "--");
         while let Some(argument) = options.next() {
             let option = match argument.split_once('=') {
-                Some((option, _)) if option.starts_with("--") => {
+                Some((option, value)) if option.starts_with("--") => {
                     if ALLOWED_FLAGS.contains(&option) {
                         return Err(error(format!("give {option:?} a value, but it takes none")));
                     }
                     if !ALLOWED_VALUE_OPTIONS.contains(&option) {
                         return Err(refused(&error, option));
+                    }
+                    if value.is_empty() {
+                        return Err(error(format!("leave {option:?} without a value")));
                     }
                     option
                 }
@@ -358,7 +361,7 @@ fn read_coverage_runs(entry: &Value, name: &str) -> Result<Option<Vec<Vec<String
                 _ if ALLOWED_VALUE_OPTIONS.contains(&argument.as_str()) => {
                     if options.next().is_none_or(|value| value.starts_with('-')) {
                         return Err(error(format!(
-                            "give {argument:?} no value; put its value next, before any `--`, not starting with `-`"
+                            "leave {argument:?} without a value; put its value in the next argument, before any `--`, not starting with `-`"
                         )));
                     }
                     argument.as_str()

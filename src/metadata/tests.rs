@@ -656,19 +656,23 @@ fn rejects_invalid_consumer_coverage_settings() {
         ),
         (
             json!([{"repository": "o/a", "arguments": ["--lib", "--package"]}]),
-            "Cargo metadata external test entry \"a\": arguments give \"--package\" no value; put its value next, before any `--`, not starting with `-`",
+            "Cargo metadata external test entry \"a\": arguments leave \"--package\" without a value; put its value in the next argument, before any `--`, not starting with `-`",
         ),
         (
             json!([{"repository": "o/a", "arguments": ["--package", "--", "client"]}]),
-            "arguments give \"--package\" no value",
+            "arguments leave \"--package\" without a value",
         ),
         (
             json!([{"repository": "o/a", "arguments": ["-p", "--no-run"]}]),
-            "arguments give \"-p\" no value",
+            "arguments leave \"-p\" without a value",
         ),
         (
             json!([{"repository": "o/a", "arguments": ["--lib=yes"]}]),
             "arguments give \"--lib\" a value, but it takes none",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--package="]}]),
+            "Cargo metadata external test entry \"a\": arguments leave \"--package\" without a value",
         ),
         (
             json!([{"repository": "o/a", "arguments": [""]}]),

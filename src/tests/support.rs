@@ -137,6 +137,8 @@ if [ "$1" = "metadata" ]; then
 		cat "$fixtures/metadata.json"
 	elif [ "$4" = "--no-deps" ]; then
 		cat "$BAKE_TEST_WORKSPACE_METADATA"
+	elif [ -f "$fixtures/full-metadata.json" ]; then
+		cat "$fixtures/full-metadata.json"
 	else
 		cat "$BAKE_TEST_DOWNSTREAM_METADATA"
 	fi

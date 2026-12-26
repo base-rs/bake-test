@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use super::{ConsumerCoverage, Measurement, check_selections, measure, package_name};
+use super::{ConsumerCoverage, Measurement, check_selections, measure};
 use crate::external::Checkout;
 use crate::metadata::{ExternalRepository, Package};
 use crate::test_support::{Environment, TemporaryDirectory};
@@ -337,65 +337,53 @@ fn reports_runs_it_cannot_start_or_read() {
 }
 
 #[test]
-fn reads_the_package_name_of_a_package_id_specification() {
-    for (spec, name) in [
-        ("library", "library"),
-        ("library@0.4.1", "library"),
-        ("library:0.4.1", "library"),
-        ("https://github.com/socketry/tools#library:0.4.1", "library"),
-        ("https://github.com/socketry/library", "library"),
-        ("https://github.com/socketry/library/#0.4.1", "library"),
-        ("https://github.com/socketry/tools#library@0.4.1", "library"),
-        ("path+file:///home/user/library", "library"),
-        (
-            "registry+https://github.com/rust-lang/crates.io-index#library",
-            "library",
-        ),
-    ] {
-        assert_eq!(package_name(spec), name, "{spec}");
-    }
-}
-
-#[test]
 fn refuses_selecting_a_package_outside_a_consumers_workspace() {
-    let check = |run: &[&str]| {
+    let check = |members: &[&str], run: &[&str]| {
         let repository = repository("alpha", runs(&[&["--lib"], run]));
         check_selections(&[Checkout {
             repository: &repository,
             path: PathBuf::from("alpha"),
-            members: vec!["app".to_owned(), "tools".to_owned()],
+            members: members.iter().map(|member| (*member).to_owned()).collect(),
         }])
         .map_err(|error| error.to_string())
     };
+    let members = ["app", "tools"];
     assert_eq!(
-        check(&[
-            "-p",
-            "app",
-            "--package=tools@1.0",
-            "--package",
-            "tools:1",
-            "--package",
-            "lib*",
-            "--",
-            "-p",
-            "library"
-        ]),
+        check(
+            &members,
+            &[
+                "-p",
+                "app",
+                "--package=tools",
+                "--package",
+                "lib*",
+                "--",
+                "-p",
+                "library"
+            ]
+        ),
         Ok(())
     );
-    assert_eq!(check(&["-p"]), Ok(()));
-    for (run, package) in [
-        (&["-p", "library"][..], "library"),
-        (&["--package", "app", "--package=runtime:0.8.0"], "runtime"),
-        (
-            &["--package", "https://github.com/socketry/library#0.4.1"],
-            "library",
-        ),
+    assert_eq!(check(&members, &["-p"]), Ok(()));
+    for spec in [
+        "app@0.5",
+        "app:0.5",
+        "registry+https://github.com/rust-lang/crates.io-index#app@0.5",
+        "path+file:///home/user/app",
     ] {
         assert_eq!(
-            check(run),
+            check(&members, &["--package", spec]),
             Err(format!(
-                "external repository \"alpha\" selects the package {package:?}, which is not a member of its workspace; Cargo would run that package's own tests, which would count as the consumer's, so select only its workspace's packages"
+                "external repository \"alpha\" selects the package {spec:?} by a qualified specification, which can name a package outside its workspace that shares a member's name; select it by its bare name"
             ))
         );
     }
+    assert_eq!(
+        check(&members, &["-p", "app", "--package=library"]),
+        Err("external repository \"alpha\" selects the package \"library\", which is not a member of its workspace, whose members are \"app\", \"tools\"; Cargo would run that package's own tests, which would count as the consumer's".to_owned())
+    );
+    assert_eq!(
+        check(&[], &["-p", "app"]),
+        Err("external repository \"alpha\" selects the package \"app\", but its Cargo metadata lists no workspace members".to_owned())
+    );
 }

@@ -1058,22 +1058,25 @@ fn consumer_workspace(
         "version": "0.2.0",
         "manifest_path": root.join("external/beta/Cargo.toml"),
     });
-    let log = prepare_cargo(
-        environment,
-        root,
-        &metadata,
-        &json!({
-            "workspace_members": ["alpha-id"],
-            "packages": [
-                {"id": "alpha-id", "name": "alpha"},
-                {"id": package.package_identifier, "name": package.name},
-                {"id": "beta-id", "name": "beta"},
-            ],
-            "resolve": {"nodes": [{"deps": [{"pkg": package.package_identifier}, {"pkg": "beta-id"}]}]}
-        }),
-    );
+    let mut downstream = json!({
+        "workspace_members": ["alpha-id"],
+        "packages": [
+            {"id": "alpha-id", "name": "alpha"},
+            {"id": package.package_identifier, "name": package.name},
+            {"id": "beta-id", "name": "beta"},
+        ],
+        "resolve": {"nodes": [{"deps": [{"pkg": package.package_identifier}, {"pkg": "beta-id"}]}]}
+    });
+    let log = prepare_cargo(environment, root, &metadata, &downstream);
     let fixtures = root.join("fixtures");
     fs::create_dir_all(fixtures.join("beta")).expect("create beta's fixtures");
+    // beta's own resolve, whose only member is beta.
+    downstream["workspace_members"] = json!(["beta-id"]);
+    fs::write(
+        fixtures.join("beta/full-metadata.json"),
+        downstream.to_string(),
+    )
+    .expect("write beta's full metadata");
     fs::write(
         fixtures.join("beta/metadata.json"),
         workspace_metadata(&root.join("external/beta"), vec![], vec![beta]).to_string(),
@@ -1373,17 +1376,27 @@ fn consumer_coverage_refuses_selecting_a_package_patched_into_a_consumer() {
     let mut metadata: JsonValue =
         serde_json::from_str(&fs::read_to_string(&path).expect("read the metadata"))
             .expect("parse the metadata");
-    // alpha's own package is a member; beta's is patched in from the checkout alpha reaches through patch.
-    metadata["metadata"]["bake"]["test"]["external"][0]["arguments"] =
-        json!([["-p", "alpha"], ["--package=beta:0.2.0"]]);
-    fs::write(&path, metadata.to_string()).expect("write metadata selecting beta in alpha");
     let mut context = context_with_hook(root, hook_succeeds);
 
+    // Each consumer may select its own package, read from its own checkout's metadata.
+    metadata["metadata"]["bake"]["test"]["external"][0]["arguments"] = json!(["-p", "alpha"]);
+    metadata["metadata"]["bake"]["test"]["external"][1]["arguments"] = json!(["-p", "beta"]);
+    fs::write(&path, metadata.to_string())
+        .expect("write metadata selecting each consumer's own package");
+    run_consumer_coverage(&mut context, Some(1)).expect("each consumer selects its own package");
+
+    // beta's package is patched into alpha, so it is not one of alpha's members.
+    metadata["metadata"]["bake"]["test"]["external"][0]["arguments"] =
+        json!([["-p", "alpha"], ["--package=beta"]]);
+    fs::write(&path, metadata.to_string()).expect("write metadata selecting beta in alpha");
+    let _ = fs::remove_dir_all(root.join("external"));
+    fs::remove_file(root.join("before-called")).expect("reset the hook's marker");
+    fs::write(&log, "").expect("reset the Cargo calls");
     let error = run_consumer_coverage(&mut context, Some(1))
         .expect_err("alpha selects beta's package")
         .to_string();
     assert!(
-        error.starts_with("external repository \"alpha\" selects the package \"beta\", which is not a member of its workspace"),
+        error.starts_with("external repository \"alpha\" selects the package \"beta\", which is not a member of its workspace, whose members are \"alpha\";"),
         "{error}"
     );
     assert!(!root.join("before-called").exists());

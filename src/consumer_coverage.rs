@@ -103,7 +103,7 @@ pub(crate) fn measure(
     report::compare(&root, workspace, consumers, measurement.exclusions, &output)
 }
 
-/// Refuses a `-p`/`--package` in a consumer's runs that names a package outside the consumer's workspace: Cargo runs such a package's own tests too, which would count as the consumer reaching this workspace's code. A pattern is let through, since Cargo matches patterns only against workspace members.
+/// Refuses a `-p`/`--package` in a consumer's runs that could select a package outside the consumer's workspace: Cargo runs such a package's own tests too, which would count as the consumer reaching this workspace's code. A bare name must be a member, and Cargo refuses one that matches two packages as ambiguous; a pattern is let through, since Cargo matches patterns only against workspace members; and a qualified specification, such as `app@0.5`, is refused, since it can select a non-member that shares a member's name.
 pub(crate) fn check_selections(checkouts: &[Checkout<'_>]) -> Result<()> {
     for checkout in checkouts {
         let name = &checkout.repository.name;
@@ -122,35 +122,32 @@ pub(crate) fn check_selections(checkouts: &[Checkout<'_>]) -> Result<()> {
                 if spec.contains(['*', '?', '[']) {
                     continue;
                 }
-                let package = package_name(spec);
-                if !checkout.members.iter().any(|member| member == package) {
+                if spec.contains(['@', ':', '#', '/']) {
                     return Err(Error::new(format!(
-                        "external repository {name:?} selects the package {package:?}, which is not a member of its workspace; Cargo would run that package's own tests, which would count as the consumer's, so select only its workspace's packages"
+                        "external repository {name:?} selects the package {spec:?} by a qualified specification, which can name a package outside its workspace that shares a member's name; select it by its bare name"
                     )));
                 }
+                if checkout.members.iter().any(|member| member == spec) {
+                    continue;
+                }
+                if checkout.members.is_empty() {
+                    return Err(Error::new(format!(
+                        "external repository {name:?} selects the package {spec:?}, but its Cargo metadata lists no workspace members"
+                    )));
+                }
+                let members: Vec<String> = checkout
+                    .members
+                    .iter()
+                    .map(|member| format!("{member:?}"))
+                    .collect();
+                return Err(Error::new(format!(
+                    "external repository {name:?} selects the package {spec:?}, which is not a member of its workspace, whose members are {}; Cargo would run that package's own tests, which would count as the consumer's",
+                    members.join(", ")
+                )));
             }
         }
     }
     Ok(())
-}
-
-/// The package name of a Cargo package ID specification: `name`, `name@version` or `name:version`, or a URL whose fragment, or else last path segment, names it.
-fn package_name(spec: &str) -> &str {
-    let (url, fragment) = match spec.split_once('#') {
-        Some((url, fragment)) => (Some(url), fragment),
-        None if spec.contains("://") => (Some(spec), ""),
-        None => (None, spec),
-    };
-    let name = fragment.split(['@', ':']).next().unwrap_or(fragment);
-    match url {
-        Some(url)
-            if name.is_empty()
-                || name.starts_with(|character: char| character.is_ascii_digit()) =>
-        {
-            url.trim_end_matches('/').rsplit('/').next().unwrap_or(url)
-        }
-        _ => name,
-    }
 }
 
 fn jobs(measurement: &Measurement<'_>, output: &Path) -> Vec<Job> {
