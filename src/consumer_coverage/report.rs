@@ -234,7 +234,7 @@ pub(crate) fn item_name(symbol: &str) -> String {
             *trait_begun = true;
         }
     }
-    // Legacy symbols name a closure `{{closure}}`; v0 symbols, `{closure#N}`.
+    // `-C instrument-coverage` makes rustc use v0 symbols, which name a closure `{closure#N}`; legacy symbols' `{{closure}}` is folded too, as a fallback.
     name = name.replace("::{{closure}}", "");
     while let Some(start) = name.find("::{closure#") {
         let end = name[start..]
@@ -262,8 +262,9 @@ pub(crate) struct ConsumerCoverage {
     /// Items with regions that consumers' builds contain but no run covers.
     pub uncovered: Vec<ItemRegions>,
     pub not_built: NotBuilt,
-    /// The directory holding every run's log and JSON report.
-    pub reports: PathBuf,
+    /// The directory holding every run's log and JSON report, when anything ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reports: Option<PathBuf>,
     /// The configured downstream repositories that set `coverage = false`, and so were not measured.
     pub left_out: Vec<String>,
 }
@@ -372,7 +373,7 @@ pub(crate) fn compare(
 
     let mut coverage = ConsumerCoverage {
         library_regions: library.len(),
-        reports: reports.to_owned(),
+        reports: Some(reports.to_owned()),
         ..ConsumerCoverage::default()
     };
     let mut tallies: BTreeMap<(&Path, String), Tally> = BTreeMap::new();
@@ -520,6 +521,12 @@ impl fmt::Display for ConsumerCoverage {
             self.reached_regions
         )];
         lines.extend(self.consumers.iter().map(|consumer| {
+            if consumer.built_regions == 0 {
+                return format!(
+                    "  {}: its build contains none of this workspace's code; check that it depends on this workspace's packages",
+                    consumer.name
+                );
+            }
             format!(
                 "  {}: reaches {} of the {} its build contains",
                 consumer.name,
@@ -557,10 +564,9 @@ impl fmt::Display for ConsumerCoverage {
             )
         }));
         lines.extend(self.not_built.items.iter().map(item_line));
-        lines.push(format!(
-            "Reports and logs are in {}.",
-            self.reports.display()
-        ));
+        if let Some(reports) = &self.reports {
+            lines.push(format!("Reports and logs are in {}.", reports.display()));
+        }
         formatter.write_str(&lines.join("\n"))
     }
 }

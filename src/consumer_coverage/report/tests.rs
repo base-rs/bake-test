@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use super::{ConsumerCoverage, Regions, compare, item_name, read};
+use super::{ConsumerCoverage, ConsumerReach, Regions, compare, item_name, read};
 use crate::exclusions::Exclusion;
 use crate::test_support::TemporaryDirectory;
 use serde_json::{Value, json};
@@ -282,6 +282,22 @@ fn names_items_without_hashes_generic_arguments_or_closures() {
         ("fixture::broken::{closure#0", "fixture::broken"),
         ("fixture as other", "fixture as other"),
         (
+            "_RINvNtCseDZgyRCyxXC_11base_buffer7storage10drop_ownerKb1_ECs3lM2cwtZDON_11allocations",
+            "base_buffer::storage::drop_owner",
+        ),
+        (
+            "_RNCNvCs3lM2cwtZDON_11allocationss_47headers_before_shared_payloads_allocate_nothing0B3_",
+            "allocations::headers_before_shared_payloads_allocate_nothing",
+        ),
+        (
+            "_RNvMs0_NtCseDZgyRCyxXC_11base_buffer11buffer_listNtB5_10BufferList11drop_shared",
+            "<base_buffer::buffer_list::BufferList>::drop_shared",
+        ),
+        (
+            "_RNvXININtCseDZgyRCyxXC_11base_buffer8provider0pERpNtB5_8Provider11reservationB7_",
+            "<&_ as base_buffer::provider::Provider>::reservation",
+        ),
+        (
             "_ZN7fixture3run28_$u7b$$u7b$closure$u7d$$u7d$17h0123456789abcdefE",
             "fixture::run",
         ),
@@ -383,6 +399,23 @@ Not built by any consumer: 2 regions, in 1 file no consumer's build contains and
   src/test_only.rs: 1 region
   src/lib.rs:19 fixture::own_only: its 1 region
 Reports and logs are in /reports."
+    );
+    assert_eq!(
+        ConsumerCoverage {
+            consumers: vec![ConsumerReach {
+                name: "unrelated".to_owned(),
+                built_regions: 0,
+                reached_regions: 0,
+            }],
+            ..ConsumerCoverage::default()
+        }
+        .to_string(),
+        "Consumer coverage of 0 source regions that consumers' builds contain: this workspace's tests cover 0, and consumers' tests reach 0.
+  unrelated: its build contains none of this workspace's code; check that it depends on this workspace's packages
+Covered by this workspace's tests but reached by no consumer: 0 regions in 0 items.
+Covered by no run: 0 regions in 0 items.
+Reached by consumers but not covered by this workspace's tests: 0 regions.
+Not built by any consumer: 0 regions, in 0 files no consumer's build contains and 0 items."
     );
     assert_eq!(
         ConsumerCoverage::default().to_string(),

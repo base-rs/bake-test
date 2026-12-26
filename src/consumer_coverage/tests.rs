@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use super::{Measurement, measure};
+use super::{ConsumerCoverage, Measurement, measure};
 use crate::external::Checkout;
 use crate::metadata::{ExternalRepository, Package};
 use crate::test_support::{Environment, TemporaryDirectory};
@@ -195,6 +195,7 @@ fn runs_each_workspace_in_its_own_target_directory_and_compares_them() {
 
     let output = fixture.target.join("consumer-coverage");
     assert_eq!(json["reports"], json!(output));
+    assert!(ConsumerCoverage::default().reports.is_none());
     let calls = fs::read_to_string(&fixture.log).expect("read the Cargo calls");
     let mut calls: Vec<_> = calls.lines().collect();
     calls.sort_unstable();

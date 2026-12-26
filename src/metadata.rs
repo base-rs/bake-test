@@ -167,6 +167,16 @@ pub(crate) fn read_external_repositories(
 
     let mut repositories = Vec::with_capacity(entries.len());
     for entry in entries {
+        if let Some(key) = entry.as_object().and_then(|table| {
+            table
+                .keys()
+                .find(|key| !EXTERNAL_KEYS.contains(&key.as_str()))
+        }) {
+            return Err(Error::new(format!(
+                "Cargo metadata external test entry has unknown key {key:?}; expected {}",
+                EXTERNAL_KEYS.join(", ")
+            )));
+        }
         let repository = required_string(entry, "repository", "external test entry")?;
         let branch = entry
             .get("branch")
@@ -263,8 +273,53 @@ fn read_coverage(entry: &Value) -> Result<bool> {
         .ok_or_else(|| Error::new("Cargo metadata external test coverage must be a boolean"))
 }
 
+/// The keys of an external entry, which rejects others so that a mistyped key, such as `patches`, fails rather than being ignored.
+const EXTERNAL_KEYS: [&str; 6] = [
+    "repository",
+    "branch",
+    "name",
+    "patch",
+    "coverage",
+    "arguments",
+];
+
+/// The cargo-llvm-cov flags that `test:coverage:consumers` sets itself, or that would stop a run from testing and writing the full JSON report it reads.
+const RESERVED_ARGUMENTS: [&str; 15] = [
+    "--no-run",
+    "--no-report",
+    "--summary-only",
+    "--skip-functions",
+    "--json",
+    "--lcov",
+    "--cobertura",
+    "--codecov",
+    "--text",
+    "--html",
+    "--open",
+    "--output-path",
+    "--output-dir",
+    "--dep-coverage",
+    "--no-rustc-wrapper",
+];
+
 /// One run for an array of strings, and one run for each array in an array of arrays of strings.
 fn read_coverage_runs(entry: &Value) -> Result<Option<Vec<Vec<String>>>> {
+    let runs = read_coverage_arguments(entry)?;
+    for run in runs.iter().flatten() {
+        let options = run.iter().take_while(|argument| *argument != "--");
+        for argument in options {
+            let flag = argument.split('=').next().unwrap_or(argument);
+            if RESERVED_ARGUMENTS.contains(&flag) {
+                return Err(Error::new(format!(
+                    "Cargo metadata external test arguments cannot include {flag}: test:coverage:consumers sets the report options itself, and needs every run to test and write a full JSON report"
+                )));
+            }
+        }
+    }
+    Ok(runs)
+}
+
+fn read_coverage_arguments(entry: &Value) -> Result<Option<Vec<Vec<String>>>> {
     let Some(arguments) = entry.get("arguments") else {
         return Ok(None);
     };

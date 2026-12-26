@@ -510,6 +510,23 @@ fn reads_consumer_coverage_settings_of_external_repositories() {
 }
 
 #[test]
+fn accepts_reserved_flags_after_the_test_binaries_separator() {
+    let repositories = read_external_repositories(
+        &external(json!([{"repository": "o/a", "arguments": ["--lib", "--", "--json"]}])),
+        Path::new("."),
+    )
+    .expect("flags after -- go to the test binaries");
+    assert_eq!(
+        repositories[0].coverage_runs,
+        Some(vec![vec![
+            "--lib".to_owned(),
+            "--".to_owned(),
+            "--json".to_owned()
+        ]])
+    );
+}
+
+#[test]
 fn rejects_invalid_consumer_coverage_settings() {
     let invalid = [
         (
@@ -551,6 +568,18 @@ fn rejects_invalid_consumer_coverage_settings() {
         (
             json!([{"repository": "o/a", "arguments": [["--workspace", 1]]}]),
             "arguments must be a nonempty array",
+        ),
+        (
+            json!([{"repository": "o/a", "patches": ["b"]}]),
+            "unknown key \"patches\"; expected repository, branch, name, patch, coverage, arguments",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--workspace", "--no-run"]}]),
+            "arguments cannot include --no-run",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": [["--lib"], ["--output-path=x.json"]]}]),
+            "arguments cannot include --output-path",
         ),
     ];
     for (entries, expected) in invalid {
