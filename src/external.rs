@@ -43,8 +43,8 @@ pub(crate) fn select(
 pub(crate) struct Checkout<'a> {
     pub repository: &'a ExternalRepository,
     pub path: PathBuf,
-    /// The names of the packages patched into it: this workspace's, and those of every checkout it reaches through `patch`.
-    pub patched: Vec<String>,
+    /// The names of its workspace members, the only packages its runs may select with `-p`.
+    pub members: Vec<String>,
 }
 
 /// Check out `selected`, with the repositories they name in `patch`, and those name, then patch each selected checkout with this workspace's packages and those of every checkout it reaches so, update its lockfile, and check that the patches are selected.
@@ -89,11 +89,11 @@ pub(crate) fn prepare<'a>(
         }
         manifest::patch_checkout(&path, &packages)?;
         cargo::update_in(&path)?;
-        ensure_local_patches_are_selected(&path, &packages)?;
+        let members = ensure_local_patches_are_selected(&path, &packages)?;
         checkouts.push(Checkout {
             repository,
             path,
-            patched: packages.into_iter().map(|package| package.name).collect(),
+            members,
         });
     }
     Ok(checkouts)
@@ -205,10 +205,11 @@ fn normalize_repository(repository: &str) -> String {
     }
 }
 
+/// Checks that every dependency on one of `local_packages` in the checkout resolves to the local package, and returns the names of the checkout's workspace members.
 pub(crate) fn ensure_local_patches_are_selected(
     checkout: &Path,
     local_packages: &[Package],
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let bytes = cargo::metadata_in(checkout, false)?;
     let metadata: Value = serde_json::from_slice(&bytes).map_err(|error| {
         Error::new(format!(
@@ -272,7 +273,14 @@ pub(crate) fn ensure_local_patches_are_selected(
         }
     }
 
-    Ok(())
+    // The workspace members' names, which a consumer's runs may select with `-p`.
+    Ok(metadata
+        .get("workspace_members")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|member| package_names.get(member.as_str()?).cloned())
+        .collect())
 }
 
 pub(crate) fn run_cargo(checkout: &Path, arguments: &[String]) -> Result<()> {

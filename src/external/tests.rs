@@ -175,6 +175,7 @@ fn validates_that_downstream_dependencies_select_local_packages() {
     fs::write(
         &metadata,
         json!({
+            "workspace_members": [7, "unknown-member", "path+file:///workspace/local#local@0.1.0"],
             "packages": [
                 {"name": "missing-id"},
                 {"id": "missing-name"},
@@ -193,8 +194,11 @@ fn validates_that_downstream_dependencies_select_local_packages() {
         .to_string(),
     )
     .expect("write selected local package metadata");
-    ensure_local_patches_are_selected(&checkout, std::slice::from_ref(&local_package))
-        .expect("accept a resolved local package");
+    assert_eq!(
+        ensure_local_patches_are_selected(&checkout, std::slice::from_ref(&local_package))
+            .expect("accept a resolved local package"),
+        ["local"]
+    );
 
     let error_documents = [
         (json!({}), "did not contain packages"),

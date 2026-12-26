@@ -620,7 +620,7 @@ fn rejects_invalid_consumer_coverage_settings() {
         ),
         (
             json!([{"repository": "o/a", "patches": ["b"]}]),
-            "unknown key \"patches\"; expected repository, branch, name, patch, coverage, arguments",
+            "Cargo metadata external test entry for \"o/a\" has unknown key \"patches\"; expected repository, branch, name, patch, coverage, arguments",
         ),
         (
             json!([{"repository": "o/a", "arguments": ["--workspace", "--no-run"]}]),

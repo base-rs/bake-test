@@ -1063,7 +1063,9 @@ fn consumer_workspace(
         root,
         &metadata,
         &json!({
+            "workspace_members": ["alpha-id"],
             "packages": [
+                {"id": "alpha-id", "name": "alpha"},
                 {"id": package.package_identifier, "name": package.name},
                 {"id": "beta-id", "name": "beta"},
             ],
@@ -1357,5 +1359,37 @@ fn external_tests_patch_in_every_repository_reached_through_patch() {
             .expect_err("two checkouts publish beta")
             .to_string()
             .contains("external repository \"alpha\" patches in \"gamma\", but this workspace or another checkout it patches in also publishes a package named \"beta\"")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn consumer_coverage_refuses_selecting_a_package_patched_into_a_consumer() {
+    let temporary_directory = TemporaryDirectory::new();
+    let root = temporary_directory.path();
+    let environment = Environment::new();
+    let (log, _) = consumer_workspace(&environment, root);
+    let path = root.join("workspace-metadata.json");
+    let mut metadata: JsonValue =
+        serde_json::from_str(&fs::read_to_string(&path).expect("read the metadata"))
+            .expect("parse the metadata");
+    // alpha's own package is a member; beta's is patched in from the checkout alpha reaches through patch.
+    metadata["metadata"]["bake"]["test"]["external"][0]["arguments"] =
+        json!([["-p", "alpha"], ["--package=beta:0.2.0"]]);
+    fs::write(&path, metadata.to_string()).expect("write metadata selecting beta in alpha");
+    let mut context = context_with_hook(root, hook_succeeds);
+
+    let error = run_consumer_coverage(&mut context, Some(1))
+        .expect_err("alpha selects beta's package")
+        .to_string();
+    assert!(
+        error.starts_with("external repository \"alpha\" selects the package \"beta\", which is not a member of its workspace"),
+        "{error}"
+    );
+    assert!(!root.join("before-called").exists());
+    assert!(
+        !fs::read_to_string(log)
+            .expect("read Cargo calls")
+            .contains("llvm-cov")
     );
 }

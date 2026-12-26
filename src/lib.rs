@@ -228,6 +228,7 @@ fn run_consumer_coverage(
     let target_directory = metadata::target_directory(&metadata)?;
 
     let checkouts = external::prepare(context, &workspace, &consumers)?;
+    consumer_coverage::check_selections(&checkouts)?;
     run_before_test_hook(context)?;
 
     let parallelism = jobs.unwrap_or_else(|| {

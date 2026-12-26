@@ -62,9 +62,6 @@ pub(crate) fn measure(
     measurement: &Measurement<'_>,
     parallelism: usize,
 ) -> Result<ConsumerCoverage> {
-    for checkout in measurement.checkouts {
-        check_selection(checkout)?;
-    }
     let output = measurement.target_directory.join("consumer-coverage");
     fs::create_dir_all(&output).map_err(|error| {
         Error::new(format!(
@@ -106,43 +103,45 @@ pub(crate) fn measure(
     report::compare(&root, workspace, consumers, measurement.exclusions, &output)
 }
 
-/// Refuses a `-p`/`--package` in a consumer's runs that names a package patched into it, whose own tests would count as the consumer reaching this workspace's code, or a pattern that could match one.
-fn check_selection(checkout: &Checkout<'_>) -> Result<()> {
-    let name = &checkout.repository.name;
-    for run in checkout.repository.coverage_runs.iter().flatten() {
-        let mut options = run.iter().take_while(|argument| *argument != "--");
-        while let Some(argument) = options.next() {
-            let spec = match argument.split_once('=') {
-                Some(("--package", spec)) => spec,
-                _ if argument == "-p" || argument == "--package" => {
-                    options.next().map_or("", String::as_str)
+/// Refuses a `-p`/`--package` in a consumer's runs that names a package outside the consumer's workspace: Cargo runs such a package's own tests too, which would count as the consumer reaching this workspace's code. A pattern is let through, since Cargo matches patterns only against workspace members.
+pub(crate) fn check_selections(checkouts: &[Checkout<'_>]) -> Result<()> {
+    for checkout in checkouts {
+        let name = &checkout.repository.name;
+        for run in checkout.repository.coverage_runs.iter().flatten() {
+            let mut options = run.iter().take_while(|argument| *argument != "--");
+            while let Some(argument) = options.next() {
+                let spec = match argument.split_once('=') {
+                    Some(("--package", spec)) => spec,
+                    // Reading the metadata refuses a `-p` without a value, so this is only a fallback.
+                    _ if argument == "-p" || argument == "--package" => match options.next() {
+                        Some(spec) => spec.as_str(),
+                        None => continue,
+                    },
+                    _ => continue,
+                };
+                if spec.contains(['*', '?', '[']) {
+                    continue;
                 }
-                _ => continue,
-            };
-            if spec.contains(['*', '?', '[']) {
-                return Err(Error::new(format!(
-                    "external repository {name:?} selects the package pattern {spec:?}, which could match a package patched into it, whose own tests would then count as the consumer's; name the consumer's own packages"
-                )));
-            }
-            let package = package_name(spec);
-            if checkout.patched.iter().any(|patched| patched == package) {
-                return Err(Error::new(format!(
-                    "external repository {name:?} selects the package {package:?}, which is patched into it, so its own tests would count as the consumer's; select the consumer's own packages"
-                )));
+                let package = package_name(spec);
+                if !checkout.members.iter().any(|member| member == package) {
+                    return Err(Error::new(format!(
+                        "external repository {name:?} selects the package {package:?}, which is not a member of its workspace; Cargo would run that package's own tests, which would count as the consumer's, so select only its workspace's packages"
+                    )));
+                }
             }
         }
     }
     Ok(())
 }
 
-/// The package name of a Cargo package ID specification: `name`, `name@version`, or a URL whose fragment, or else last path segment, names it.
+/// The package name of a Cargo package ID specification: `name`, `name@version` or `name:version`, or a URL whose fragment, or else last path segment, names it.
 fn package_name(spec: &str) -> &str {
     let (url, fragment) = match spec.split_once('#') {
         Some((url, fragment)) => (Some(url), fragment),
         None if spec.contains("://") => (Some(spec), ""),
         None => (None, spec),
     };
-    let name = fragment.split('@').next().unwrap_or(fragment);
+    let name = fragment.split(['@', ':']).next().unwrap_or(fragment);
     match url {
         Some(url)
             if name.is_empty()

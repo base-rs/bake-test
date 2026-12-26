@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use super::{ConsumerCoverage, Measurement, check_selection, measure, package_name};
+use super::{ConsumerCoverage, Measurement, check_selections, measure, package_name};
 use crate::external::Checkout;
 use crate::metadata::{ExternalRepository, Package};
 use crate::test_support::{Environment, TemporaryDirectory};
@@ -140,7 +140,7 @@ impl Fixture {
             .map(|repository| Checkout {
                 repository,
                 path: self.base().join(&repository.name),
-                patched: vec![self.package.name.clone()],
+                members: vec![repository.name.clone()],
             })
             .collect();
         measure(
@@ -341,6 +341,8 @@ fn reads_the_package_name_of_a_package_id_specification() {
     for (spec, name) in [
         ("library", "library"),
         ("library@0.4.1", "library"),
+        ("library:0.4.1", "library"),
+        ("https://github.com/socketry/tools#library:0.4.1", "library"),
         ("https://github.com/socketry/library", "library"),
         ("https://github.com/socketry/library/#0.4.1", "library"),
         ("https://github.com/socketry/tools#library@0.4.1", "library"),
@@ -355,46 +357,45 @@ fn reads_the_package_name_of_a_package_id_specification() {
 }
 
 #[test]
-fn refuses_selecting_a_patched_package_in_a_consumer() {
+fn refuses_selecting_a_package_outside_a_consumers_workspace() {
     let check = |run: &[&str]| {
         let repository = repository("alpha", runs(&[&["--lib"], run]));
-        check_selection(&Checkout {
+        check_selections(&[Checkout {
             repository: &repository,
             path: PathBuf::from("alpha"),
-            patched: vec!["library".to_owned(), "runtime".to_owned()],
-        })
+            members: vec!["app".to_owned(), "tools".to_owned()],
+        }])
         .map_err(|error| error.to_string())
     };
     assert_eq!(
-        check(&["-p", "app", "--package=tools@1.0", "--", "-p", "library"]),
+        check(&[
+            "-p",
+            "app",
+            "--package=tools@1.0",
+            "--package",
+            "tools:1",
+            "--package",
+            "lib*",
+            "--",
+            "-p",
+            "library"
+        ]),
         Ok(())
     );
     assert_eq!(check(&["-p"]), Ok(()));
-    for run in [
-        &["-p", "library"][..],
-        &["--package", "app", "--package=runtime@0.8.0"],
-        &["--package", "https://github.com/socketry/library#0.4.1"],
+    for (run, package) in [
+        (&["-p", "library"][..], "library"),
+        (&["--package", "app", "--package=runtime:0.8.0"], "runtime"),
+        (
+            &["--package", "https://github.com/socketry/library#0.4.1"],
+            "library",
+        ),
     ] {
-        let error = check(run).expect_err("a patched package");
-        assert!(
-            error.starts_with("external repository \"alpha\" selects the package \"")
-                && error.ends_with("which is patched into it, so its own tests would count as the consumer's; select the consumer's own packages"),
-            "{error}"
+        assert_eq!(
+            check(run),
+            Err(format!(
+                "external repository \"alpha\" selects the package {package:?}, which is not a member of its workspace; Cargo would run that package's own tests, which would count as the consumer's, so select only its workspace's packages"
+            ))
         );
     }
-    assert!(check(&["--package=lib*"]).expect_err("a pattern").contains(
-        "selects the package pattern \"lib*\", which could match a package patched into it"
-    ));
-}
-
-#[cfg(unix)]
-#[test]
-fn refuses_a_patched_package_before_running_anything() {
-    let fixture = Fixture::new();
-    let error = fixture
-        .measure(&[repository("alpha", runs(&[&["-p", "library"]]))], 1)
-        .expect_err("alpha selects the library")
-        .to_string();
-    assert!(error.contains("selects the package \"library\""), "{error}");
-    assert!(!fixture.target.join("consumer-coverage").exists());
 }
