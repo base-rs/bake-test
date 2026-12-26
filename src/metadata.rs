@@ -201,13 +201,14 @@ pub(crate) fn read_external_repositories(
             .unwrap_or(derived_name);
         validate_checkout_name(&name)?;
 
+        let coverage_runs = read_coverage_runs(entry, &name)?;
         repositories.push(ExternalRepository {
             repository: clone_url(&repository)?,
             branch,
             name,
             patch: read_patch(entry)?,
             coverage: read_coverage(entry)?,
-            coverage_runs: read_coverage_runs(entry)?,
+            coverage_runs,
         });
     }
 
@@ -301,11 +302,12 @@ const ALLOWED_FLAGS: [&str; 14] = [
     "--offline",
 ];
 
-/// The options a consumer's run may set before a `--` that take a value, as the next argument or, for a long option, after `=`.
+/// The options a consumer's run may set before a `--` that take a value, as the next argument or, for a long option, after `=`. `--target` is left out: with `--no-rustc-wrapper`, which the task sets, it builds proc-macros and build scripts without coverage.
 const ALLOWED_VALUE_OPTIONS: [&str; 11] = [
     "-p",
     "--package",
     "--exclude",
+    "--exclude-from-test",
     "-F",
     "--features",
     "--bin",
@@ -313,48 +315,64 @@ const ALLOWED_VALUE_OPTIONS: [&str; 11] = [
     "--example",
     "--bench",
     "--profile",
-    "--target",
 ];
 
+/// The allowed options that cargo-llvm-cov accepts only with `--workspace`.
+const WORKSPACE_OPTIONS: [&str; 2] = ["--exclude", "--exclude-from-test"];
+
 /// One run for an array of strings, and one run for each array in an array of arrays of strings, each made only of the allowed options before a `--`.
-fn read_coverage_runs(entry: &Value) -> Result<Option<Vec<Vec<String>>>> {
+fn read_coverage_runs(entry: &Value, name: &str) -> Result<Option<Vec<Vec<String>>>> {
     let runs = read_coverage_arguments(entry)?;
+    let error = |message: String| {
+        Error::new(format!(
+            "Cargo metadata external test entry {name:?}: arguments {message}"
+        ))
+    };
     for run in runs.iter().flatten() {
+        let mut workspace = false;
+        let mut needs_workspace = None;
         let mut options = run.iter().take_while(|argument| *argument != "--");
         while let Some(argument) = options.next() {
-            if ALLOWED_FLAGS.contains(&argument.as_str()) {
-                continue;
-            }
-            if ALLOWED_VALUE_OPTIONS.contains(&argument.as_str()) {
-                if options.next().is_none_or(|value| value.starts_with('-')) {
-                    return Err(Error::new(format!(
-                        "Cargo metadata external test arguments give {argument} no value; put its value next, before any `--`"
-                    )));
-                }
-                continue;
-            }
-            let name = match argument.split_once('=') {
-                Some((name, _)) if name.starts_with("--") => {
-                    if ALLOWED_VALUE_OPTIONS.contains(&name) {
-                        continue;
+            let option = match argument.split_once('=') {
+                Some((option, _)) if option.starts_with("--") => {
+                    if ALLOWED_FLAGS.contains(&option) {
+                        return Err(error(format!("give {option:?} a value, but it takes none")));
                     }
-                    if ALLOWED_FLAGS.contains(&name) {
-                        return Err(Error::new(format!(
-                            "Cargo metadata external test arguments give {name} a value, but it takes none"
+                    if !ALLOWED_VALUE_OPTIONS.contains(&option) {
+                        return Err(refused(&error, option));
+                    }
+                    option
+                }
+                _ if ALLOWED_FLAGS.contains(&argument.as_str()) => argument.as_str(),
+                _ if ALLOWED_VALUE_OPTIONS.contains(&argument.as_str()) => {
+                    if options.next().is_none_or(|value| value.starts_with('-')) {
+                        return Err(error(format!(
+                            "give {argument:?} no value; put its value next, before any `--`, not starting with `-`"
                         )));
                     }
-                    name
+                    argument.as_str()
                 }
-                _ => argument.as_str(),
+                _ => return Err(refused(&error, argument)),
             };
-            return Err(Error::new(format!(
-                "Cargo metadata external test arguments cannot include {name}: test:coverage:consumers accepts before a `--` only the options that select what is built and tested, {}, and {}, and passes everything after the `--` to the test binaries",
-                ALLOWED_FLAGS.join(", "),
-                ALLOWED_VALUE_OPTIONS.join(", ")
-            )));
+            workspace |= option == "--workspace";
+            if WORKSPACE_OPTIONS.contains(&option) {
+                needs_workspace.get_or_insert(option);
+            }
+        }
+        if let Some(option) = needs_workspace.filter(|_| !workspace) {
+            return Err(error(format!("use {option:?}, which requires --workspace")));
         }
     }
     Ok(runs)
+}
+
+/// The error for an argument outside the allowlist, before a `--`.
+fn refused(error: &impl Fn(String) -> Error, argument: &str) -> Error {
+    error(format!(
+        "cannot include {argument:?}: test:coverage:consumers accepts before a `--` only the options that select what is built and tested, {}, and {}, and passes everything after the `--` to the test binaries",
+        ALLOWED_FLAGS.join(", "),
+        ALLOWED_VALUE_OPTIONS.join(", ")
+    ))
 }
 
 fn read_coverage_arguments(entry: &Value) -> Result<Option<Vec<Vec<String>>>> {

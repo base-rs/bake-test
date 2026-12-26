@@ -558,7 +558,7 @@ fn accepts_selection_options_and_anything_after_the_test_binaries_separator() {
         "speed",
         "--profile",
         "coverage",
-        "--target=x86_64-unknown-linux-gnu",
+        "--exclude-from-test=bench",
         "--",
         "--no-run",
     ];
@@ -624,51 +624,67 @@ fn rejects_invalid_consumer_coverage_settings() {
         ),
         (
             json!([{"repository": "o/a", "arguments": ["--workspace", "--no-run"]}]),
-            "arguments cannot include --no-run: test:coverage:consumers accepts before a `--` only the options that select what is built and tested, --workspace, --all-targets,",
+            "arguments cannot include \"--no-run\": test:coverage:consumers accepts before a `--` only the options that select what is built and tested, --workspace, --all-targets,",
         ),
         (
             json!([{"repository": "o/a", "arguments": [["--lib"], ["--output-path=x.json"]]}]),
-            "arguments cannot include --output-path:",
+            "arguments cannot include \"--output-path\":",
         ),
         (
             json!([{"repository": "o/a", "arguments": ["--fail-under-regions=90"]}]),
-            "arguments cannot include --fail-under-regions:",
+            "arguments cannot include \"--fail-under-regions\":",
         ),
         (
             json!([{"repository": "o/a", "arguments": [["--lib"], ["report"]]}]),
-            "arguments cannot include report:",
+            "arguments cannot include \"report\":",
         ),
         (
             json!([{"repository": "o/a", "arguments": ["--release", "show-env"]}]),
-            "arguments cannot include show-env:",
+            "arguments cannot include \"show-env\":",
         ),
         (
             json!([{"repository": "o/a", "arguments": ["nextest", "--lib"]}]),
-            "arguments cannot include nextest:",
+            "arguments cannot include \"nextest\":",
         ),
         (
             json!([{"repository": "o/a", "arguments": ["-pclient"]}]),
-            "arguments cannot include -pclient:",
+            "arguments cannot include \"-pclient\":",
         ),
         (
             json!([{"repository": "o/a", "arguments": ["--target-dir", "shared"]}]),
-            "arguments cannot include --target-dir:",
+            "arguments cannot include \"--target-dir\":",
         ),
         (
             json!([{"repository": "o/a", "arguments": ["--lib", "--package"]}]),
-            "arguments give --package no value; put its value next, before any `--`",
+            "Cargo metadata external test entry \"a\": arguments give \"--package\" no value; put its value next, before any `--`, not starting with `-`",
         ),
         (
             json!([{"repository": "o/a", "arguments": ["--package", "--", "client"]}]),
-            "arguments give --package no value",
+            "arguments give \"--package\" no value",
         ),
         (
             json!([{"repository": "o/a", "arguments": ["-p", "--no-run"]}]),
-            "arguments give -p no value",
+            "arguments give \"-p\" no value",
         ),
         (
             json!([{"repository": "o/a", "arguments": ["--lib=yes"]}]),
-            "arguments give --lib a value, but it takes none",
+            "arguments give \"--lib\" a value, but it takes none",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": [""]}]),
+            "arguments cannot include \"\":",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--target", "x86_64-unknown-linux-gnu"]}]),
+            "arguments cannot include \"--target\":",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": [["--workspace", "--exclude", "x"], ["--exclude=x", "--exclude-from-test", "y"]]}]),
+            "arguments use \"--exclude\", which requires --workspace",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--lib", "--exclude-from-test=y"]}]),
+            "arguments use \"--exclude-from-test\", which requires --workspace",
         ),
     ];
     for (entries, expected) in invalid {
