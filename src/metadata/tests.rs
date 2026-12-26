@@ -581,6 +581,18 @@ fn rejects_invalid_consumer_coverage_settings() {
             json!([{"repository": "o/a", "arguments": [["--lib"], ["--output-path=x.json"]]}]),
             "arguments cannot include --output-path",
         ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--ignore-filename-regex", "generated"]}]),
+            "arguments cannot include --ignore-filename-regex",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--fail-under-regions=90"]}]),
+            "arguments cannot include --fail-under-regions: test:coverage:consumers reports and does not gate",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": [["--lib"], ["report"]]}]),
+            "cannot start with the cargo llvm-cov subcommand report",
+        ),
     ];
     for (entries, expected) in invalid {
         let error = read_external_repositories(&external(entries), Path::new("."))

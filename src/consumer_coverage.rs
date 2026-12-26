@@ -212,6 +212,14 @@ fn run_job(
     // Every run appends to the log, which starts empty.
     let log_path = job.output.join("cargo.log");
     let _ = fs::remove_file(&log_path);
+    // Reports of runs an entry no longer has would otherwise stay in the reports directory.
+    for entry in fs::read_dir(&job.output).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("coverage-") && name.ends_with(".json") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 
     let mut regions = Regions::default();
     for (index, arguments) in job.runs.iter().enumerate() {

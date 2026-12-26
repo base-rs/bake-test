@@ -284,7 +284,7 @@ const EXTERNAL_KEYS: [&str; 6] = [
 ];
 
 /// The cargo-llvm-cov flags that `test:coverage:consumers` sets itself, or that would stop a run from testing and writing the full JSON report it reads.
-const RESERVED_ARGUMENTS: [&str; 15] = [
+const RESERVED_ARGUMENTS: [&str; 17] = [
     "--no-run",
     "--no-report",
     "--summary-only",
@@ -300,15 +300,39 @@ const RESERVED_ARGUMENTS: [&str; 15] = [
     "--output-dir",
     "--dep-coverage",
     "--no-rustc-wrapper",
+    "--ignore-filename-regex",
+    "--remap-path-prefix",
 ];
+
+/// Prefixes of cargo-llvm-cov's coverage thresholds, which would let a consumer's coverage fail the task, which only reports.
+const RESERVED_PREFIXES: [&str; 2] = ["--fail-under-", "--fail-uncovered-"];
+
+/// The cargo-llvm-cov subcommands that do not run tests, and so would report profiles left by an earlier run.
+const RESERVED_SUBCOMMANDS: [&str; 4] = ["report", "clean", "show-env", "nextest-archive"];
 
 /// One run for an array of strings, and one run for each array in an array of arrays of strings.
 fn read_coverage_runs(entry: &Value) -> Result<Option<Vec<Vec<String>>>> {
     let runs = read_coverage_arguments(entry)?;
     for run in runs.iter().flatten() {
+        if let Some(subcommand) = run
+            .first()
+            .filter(|first| RESERVED_SUBCOMMANDS.contains(&first.as_str()))
+        {
+            return Err(Error::new(format!(
+                "Cargo metadata external test arguments cannot start with the cargo llvm-cov subcommand {subcommand}: test:coverage:consumers needs every run to run the tests"
+            )));
+        }
         let options = run.iter().take_while(|argument| *argument != "--");
         for argument in options {
             let flag = argument.split('=').next().unwrap_or(argument);
+            if RESERVED_PREFIXES
+                .iter()
+                .any(|prefix| flag.starts_with(prefix))
+            {
+                return Err(Error::new(format!(
+                    "Cargo metadata external test arguments cannot include {flag}: test:coverage:consumers reports and does not gate on coverage"
+                )));
+            }
             if RESERVED_ARGUMENTS.contains(&flag) {
                 return Err(Error::new(format!(
                     "Cargo metadata external test arguments cannot include {flag}: test:coverage:consumers sets the report options itself, and needs every run to test and write a full JSON report"

@@ -997,10 +997,13 @@ fn consumer_coverage_skips_unconfigured_and_rejects_unpatchable_workspaces() {
         .to_string(),
     )
     .expect("write metadata with a consumer left out");
+    let left_out =
+        run_consumer_coverage(&mut context, Some(2)).expect("every consumer is left out");
+    let json = serde_json::to_value(&left_out).expect("the result serializes");
+    assert!(json.get("reports").is_none(), "{json}");
+    assert_eq!(json["left_out"], json!(["left-out"]));
     assert_eq!(
-        run_consumer_coverage(&mut context, Some(2))
-            .expect("every consumer is left out")
-            .to_string(),
+        left_out.to_string(),
         "No downstream repositories are measured for consumer coverage: every configured one sets coverage = false (left-out)"
     );
     assert!(

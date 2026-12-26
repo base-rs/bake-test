@@ -361,11 +361,18 @@ pub(crate) fn compare(
     let library_files: HashSet<&Path> =
         library.keys().map(|region| region.path.as_path()).collect();
 
+    // This workspace's own names come first: a region of a library macro that a consumer expands sits in the library's source, inside the consumer's function.
     let item = |region: &SourceRegion| {
-        std::iter::once(&own)
-            .chain(consumers.iter().map(|(_, regions)| regions))
-            .filter_map(|regions| regions.get(region))
-            .flat_map(|state| &state.items)
+        let names: Vec<&String> = match own.get(region) {
+            Some(state) => state.items.iter().collect(),
+            None => consumers
+                .iter()
+                .filter_map(|(_, regions)| regions.get(region))
+                .flat_map(|state| &state.items)
+                .collect(),
+        };
+        names
+            .into_iter()
             .min_by(|left, right| left.len().cmp(&right.len()).then_with(|| left.cmp(right)))
             .cloned()
             .unwrap_or_default()
@@ -523,7 +530,7 @@ impl fmt::Display for ConsumerCoverage {
         lines.extend(self.consumers.iter().map(|consumer| {
             if consumer.built_regions == 0 {
                 return format!(
-                    "  {}: its build contains none of this workspace's code; check that it depends on this workspace's packages",
+                    "  {}: its build contains none of this workspace's measured code; check that it depends on this workspace's packages",
                     consumer.name
                 );
             }

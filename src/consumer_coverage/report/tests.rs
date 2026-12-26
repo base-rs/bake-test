@@ -411,7 +411,7 @@ Reports and logs are in /reports."
         }
         .to_string(),
         "Consumer coverage of 0 source regions that consumers' builds contain: this workspace's tests cover 0, and consumers' tests reach 0.
-  unrelated: its build contains none of this workspace's code; check that it depends on this workspace's packages
+  unrelated: its build contains none of this workspace's measured code; check that it depends on this workspace's packages
 Covered by this workspace's tests but reached by no consumer: 0 regions in 0 items.
 Covered by no run: 0 regions in 0 items.
 Reached by consumers but not covered by this workspace's tests: 0 regions.
@@ -672,4 +672,54 @@ fn sorts_items_by_path_and_line() {
             (14, "fixture::generic")
         ]
     );
+}
+
+#[test]
+fn names_items_after_this_workspace_where_its_build_holds_the_region() {
+    let fixture = Fixture::new();
+    let lib = fixture.path("src/lib.rs");
+    let lib = &*lib.to_string_lossy();
+    let workspace = fixture.read(
+        "workspace.json",
+        &export(
+            &[fixture.path("src/lib.rs")],
+            vec![function(
+                "fixture::unused_with_a_long_name",
+                lib,
+                vec![region(LIBRARY, UNUSED_BODY, 1)],
+            )],
+        ),
+    );
+    // A consumer's function holds both regions, as when it expands a library macro; only the second is outside this workspace's build.
+    let consumer = fixture.read(
+        "consumer.json",
+        &export(
+            &[],
+            vec![
+                function(
+                    "app::run",
+                    lib,
+                    vec![
+                        region(LIBRARY, UNUSED_BODY, 0),
+                        region(LIBRARY, GENERIC_BODY, 0),
+                    ],
+                ),
+                function("app::ran", lib, vec![region(LIBRARY, GENERIC_BODY, 0)]),
+            ],
+        ),
+    );
+    let coverage = compare(
+        &fixture.root,
+        workspace,
+        vec![("app".to_owned(), consumer)],
+        &[],
+        Path::new("/reports"),
+    )
+    .expect("a valid comparison");
+    assert_eq!(
+        coverage.unreached[0].item,
+        "fixture::unused_with_a_long_name"
+    );
+    // Among names of one length, the first in order.
+    assert_eq!(coverage.uncovered[0].item, "app::ran");
 }

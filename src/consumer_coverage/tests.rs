@@ -320,11 +320,16 @@ fn reports_runs_it_cannot_start_or_read() {
     fs::create_dir_all(fixture.base().join("alpha")).expect("restore alpha's checkout");
     fs::create_dir_all(output.join("consumers/alpha")).expect("create alpha's output");
     fs::write(output.join("consumers/alpha/coverage-1.json"), "{}").expect("leave a stale report");
+    fs::write(output.join("consumers/alpha/coverage-7.json"), "{}")
+        .expect("leave a removed run's report");
+    fs::write(output.join("consumers/alpha/notes.json"), "{}").expect("leave another file");
     fixture.fixture("alpha", "no-report", "");
     assert!(
         measure(&[repository("alpha", None)])
             .contains("alpha: cargo llvm-cov --workspace --all-targets --all-features --no-rustc-wrapper --dep-coverage library wrote no report to")
     );
+    assert!(!output.join("consumers/alpha/coverage-7.json").exists());
+    assert!(output.join("consumers/alpha/notes.json").exists());
 
     fixture.fixture("workspace", "coverage.json", "{}");
     assert!(measure(&[]).contains("invalid cargo-llvm-cov JSON report"));
