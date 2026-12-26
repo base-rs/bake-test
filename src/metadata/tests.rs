@@ -543,6 +543,8 @@ fn accepts_selection_options_and_anything_after_the_test_binaries_separator() {
         "--offline",
         "-p",
         "client",
+        "-p",
+        "app@0.*",
         "--package=report",
         "--exclude",
         "clean",
@@ -656,7 +658,7 @@ fn rejects_invalid_consumer_coverage_settings() {
         ),
         (
             json!([{"repository": "o/a", "arguments": ["--lib", "--package"]}]),
-            "Cargo metadata external test entry \"a\": arguments leave \"--package\" without a value; put its value in the next argument, before any `--`, not starting with `-`",
+            "Cargo metadata external test entry \"a\": arguments leave \"--package\" without a value; give it one, not empty and not starting with `-`, in the next argument before any `--` or after `=`",
         ),
         (
             json!([{"repository": "o/a", "arguments": ["--package", "--", "client"]}]),
@@ -673,6 +675,26 @@ fn rejects_invalid_consumer_coverage_settings() {
         (
             json!([{"repository": "o/a", "arguments": ["--package="]}]),
             "Cargo metadata external test entry \"a\": arguments leave \"--package\" without a value",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["-p", ""]}]),
+            "arguments leave \"-p\" without a value",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--features=-x"]}]),
+            "arguments leave \"--features\" without a value",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": [["--lib"], ["-p", "app@0.5"]]}]),
+            "Cargo metadata external test entry \"a\": arguments select the package \"app@0.5\" by a qualified specification, which can name a package outside the consumer's workspace that shares a member's name; select it by its bare name",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--package=registry+https://github.com/rust-lang/crates.io-index#app"]}]),
+            "arguments select the package \"registry+https://github.com/rust-lang/crates.io-index#app\" by a qualified specification",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--package", "app:0.5"]}]),
+            "arguments select the package \"app:0.5\" by a qualified specification",
         ),
         (
             json!([{"repository": "o/a", "arguments": [""]}]),

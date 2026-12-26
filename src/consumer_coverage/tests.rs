@@ -357,6 +357,8 @@ fn refuses_selecting_a_package_outside_a_consumers_workspace() {
                 "--package=tools",
                 "--package",
                 "lib*",
+                "-p",
+                "a]",
                 "--",
                 "-p",
                 "library"
@@ -365,19 +367,6 @@ fn refuses_selecting_a_package_outside_a_consumers_workspace() {
         Ok(())
     );
     assert_eq!(check(&members, &["-p"]), Ok(()));
-    for spec in [
-        "app@0.5",
-        "app:0.5",
-        "registry+https://github.com/rust-lang/crates.io-index#app@0.5",
-        "path+file:///home/user/app",
-    ] {
-        assert_eq!(
-            check(&members, &["--package", spec]),
-            Err(format!(
-                "external repository \"alpha\" selects the package {spec:?} by a qualified specification, which can name a package outside its workspace that shares a member's name; select it by its bare name"
-            ))
-        );
-    }
     assert_eq!(
         check(&members, &["-p", "app", "--package=library"]),
         Err("external repository \"alpha\" selects the package \"library\", which is not a member of its workspace, whose members are \"app\", \"tools\"; Cargo would run that package's own tests, which would count as the consumer's".to_owned())

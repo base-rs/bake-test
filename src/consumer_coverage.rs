@@ -103,7 +103,7 @@ pub(crate) fn measure(
     report::compare(&root, workspace, consumers, measurement.exclusions, &output)
 }
 
-/// Refuses a `-p`/`--package` in a consumer's runs that could select a package outside the consumer's workspace: Cargo runs such a package's own tests too, which would count as the consumer reaching this workspace's code. A bare name must be a member, and Cargo refuses one that matches two packages as ambiguous; a pattern is let through, since Cargo matches patterns only against workspace members; and a qualified specification, such as `app@0.5`, is refused, since it can select a non-member that shares a member's name.
+/// Refuses a `-p`/`--package` in a consumer's runs that could select a package outside the consumer's workspace: Cargo runs such a package's own tests too, which would count as the consumer reaching this workspace's code. A bare name must be a member, and Cargo refuses one that matches two packages as ambiguous; a pattern is let through, since Cargo matches patterns only against workspace members. Reading the metadata has already refused a qualified specification, such as `app@0.5`, which can select a non-member that shares a member's name.
 pub(crate) fn check_selections(checkouts: &[Checkout<'_>]) -> Result<()> {
     for checkout in checkouts {
         let name = &checkout.repository.name;
@@ -119,15 +119,9 @@ pub(crate) fn check_selections(checkouts: &[Checkout<'_>]) -> Result<()> {
                     },
                     _ => continue,
                 };
-                if spec.contains(['*', '?', '[']) {
-                    continue;
-                }
-                if spec.contains(['@', ':', '#', '/']) {
-                    return Err(Error::new(format!(
-                        "external repository {name:?} selects the package {spec:?} by a qualified specification, which can name a package outside its workspace that shares a member's name; select it by its bare name"
-                    )));
-                }
-                if checkout.members.iter().any(|member| member == spec) {
+                if spec.contains(crate::metadata::PACKAGE_PATTERN)
+                    || checkout.members.iter().any(|member| member == spec)
+                {
                     continue;
                 }
                 if checkout.members.is_empty() {

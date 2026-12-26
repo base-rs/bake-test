@@ -328,6 +328,9 @@ const ALLOWED_VALUE_OPTIONS: [&str; 11] = [
     "--profile",
 ];
 
+/// The characters that make a `-p`/`--package` value a pattern, which Cargo matches only against workspace members.
+pub(crate) const PACKAGE_PATTERN: [char; 4] = ['*', '?', '[', ']'];
+
 /// The allowed options that cargo-llvm-cov accepts only with `--workspace`.
 const WORKSPACE_OPTIONS: [&str; 2] = ["--exclude", "--exclude-from-test"];
 
@@ -344,7 +347,7 @@ fn read_coverage_runs(entry: &Value, name: &str) -> Result<Option<Vec<Vec<String
         let mut needs_workspace = None;
         let mut options = run.iter().take_while(|argument| *argument != "--");
         while let Some(argument) = options.next() {
-            let option = match argument.split_once('=') {
+            let (option, value) = match argument.split_once('=') {
                 Some((option, value)) if option.starts_with("--") => {
                     if ALLOWED_FLAGS.contains(&option) {
                         return Err(error(format!("give {option:?} a value, but it takes none")));
@@ -352,22 +355,30 @@ fn read_coverage_runs(entry: &Value, name: &str) -> Result<Option<Vec<Vec<String
                     if !ALLOWED_VALUE_OPTIONS.contains(&option) {
                         return Err(refused(&error, option));
                     }
-                    if value.is_empty() {
-                        return Err(error(format!("leave {option:?} without a value")));
-                    }
-                    option
+                    (option, Some(value))
                 }
-                _ if ALLOWED_FLAGS.contains(&argument.as_str()) => argument.as_str(),
-                _ if ALLOWED_VALUE_OPTIONS.contains(&argument.as_str()) => {
-                    if options.next().is_none_or(|value| value.starts_with('-')) {
-                        return Err(error(format!(
-                            "leave {argument:?} without a value; put its value in the next argument, before any `--`, not starting with `-`"
-                        )));
-                    }
-                    argument.as_str()
-                }
+                _ if ALLOWED_FLAGS.contains(&argument.as_str()) => (argument.as_str(), None),
+                _ if ALLOWED_VALUE_OPTIONS.contains(&argument.as_str()) => (
+                    argument.as_str(),
+                    Some(options.next().map_or("", String::as_str)),
+                ),
                 _ => return Err(refused(&error, argument)),
             };
+            if let Some(value) = value {
+                if value.is_empty() || value.starts_with('-') {
+                    return Err(error(format!(
+                        "leave {option:?} without a value; give it one, not empty and not starting with `-`, in the next argument before any `--` or after `=`"
+                    )));
+                }
+                if matches!(option, "-p" | "--package")
+                    && !value.contains(PACKAGE_PATTERN)
+                    && value.contains(['@', ':', '#', '/'])
+                {
+                    return Err(error(format!(
+                        "select the package {value:?} by a qualified specification, which can name a package outside the consumer's workspace that shares a member's name; select it by its bare name"
+                    )));
+                }
+            }
             workspace |= option == "--workspace";
             if WORKSPACE_OPTIONS.contains(&option) {
                 needs_workspace.get_or_insert(option);
