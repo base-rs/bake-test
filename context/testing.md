@@ -129,6 +129,8 @@ Use this `test.yml` for Socketry Rust repositories. It runs formatting, Clippy, 
 
 Filter both `push` and `pull_request` to `main`. Pull request updates then run through `pull_request`, without a duplicate run from the feature-branch push; merging to `main` still runs the workflow after the merge. Keep `workflow_dispatch` for manual runs.
 
+Every step of these workflows has a timeout, so that a step that stalls, such as an install or a download, fails in minutes rather than at its job's timeout, and a re-run handles a transient failure: 5 minutes, or 10 for the coverage run and the downstream tests, which take longer as a project grows. Give each step that a project adds a timeout too: 5 minutes, or 10 where its slowest recent duration leaves too little margin under 5.
+
 ```yaml
 name: Test
 
@@ -148,18 +150,25 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        timeout-minutes: 5
       - uses: actions-rust-lang/setup-rust-toolchain@v2
+        timeout-minutes: 5
         with:
           components: clippy, llvm-tools-preview, rustfmt
           # Start new caches: older ones hold `cargo-bake` installed from `bake`, which blocks installing it from `cargo-bake`.
           cache-shared-key: coverage-cargo-bake-v1
       - name: Install Bake launcher
+        timeout-minutes: 5
         run: cargo install cargo-bake --locked
       - name: Install coverage tool
+        timeout-minutes: 5
         run: cargo install cargo-llvm-cov --locked
       - run: cargo fmt --all -- --check
+        timeout-minutes: 5
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        timeout-minutes: 5
       - name: Run tests and require complete source-region coverage
+        timeout-minutes: 10
         run: cargo bake --locked test:coverage --all-targets true
 
   minimum-rust:
@@ -167,16 +176,20 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        timeout-minutes: 5
       - name: Read the declared minimum Rust version
+        timeout-minutes: 5
         id: rust-version
         run: |
           version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
           test -n "$version" || { echo "Cargo.toml declares no rust-version" >&2; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@master
+        timeout-minutes: 5
         with:
           toolchain: ${{ steps.rust-version.outputs.version }}
       - name: Build the publishable packages with the declared minimum Rust version
+        timeout-minutes: 5
         run: |
           packages=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.publish != []) | "--package=\(.name)"')
           cargo check $packages --all-targets --locked
@@ -186,16 +199,20 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        timeout-minutes: 5
         with:
           # Copyright lines come from the full history of the commits under review, not of GitHub's merge commit.
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
       - uses: actions-rust-lang/setup-rust-toolchain@v2
+        timeout-minutes: 5
         with:
           cache-shared-key: license-cargo-bake-v1
       - name: Install Bake launcher
+        timeout-minutes: 5
         run: cargo install cargo-bake --locked
       - name: Check license files and Rust source headers
+        timeout-minutes: 5
         run: cargo bake --locked license:check
 
   test-result:
@@ -205,6 +222,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Require successful tests and coverage
+        timeout-minutes: 5
         env:
           JOB_RESULTS: ${{ toJSON(needs) }}
         run: |
@@ -242,13 +260,17 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        timeout-minutes: 5
       - uses: actions-rust-lang/setup-rust-toolchain@v2
+        timeout-minutes: 5
         with:
           # Start new caches: older ones hold `cargo-bake` installed from `bake`, which blocks installing it from `cargo-bake`.
           cache-shared-key: external-cargo-bake-v1
       - name: Install Bake launcher
+        timeout-minutes: 5
         run: cargo install cargo-bake --locked
       - name: Run downstream compatibility tests
+        timeout-minutes: 10
         run: cargo bake --locked test:external
 ```
 
