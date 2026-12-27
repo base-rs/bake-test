@@ -1382,8 +1382,15 @@ fn keeps_an_unrecorded_checkout_with_work_of_its_own_without_fetching() {
         .find(|git| git.is_file())
         .expect("find the real Git");
     let origin = origin_repository(root);
+    // A branch that tracks a file the others ignore.
+    real_git(&origin, &["switch", "--quiet", "-c", "tracked"]);
+    fs::create_dir_all(origin.join("target")).unwrap();
+    fs::write(origin.join("target/tracked"), "theirs\n").unwrap();
+    real_git(&origin, &["add", "--force", "target/tracked"]);
+    real_git(&origin, &["commit", "--quiet", "-m", "Track."]);
+    real_git(&origin, &["switch", "--quiet", "main"]);
     let context = Registry::new().context(root);
-    let downstream = repository("downstream", origin.to_str().unwrap());
+    let mut downstream = repository("downstream", origin.to_str().unwrap());
     let path = checkout(&context, &downstream).expect("clone main");
     let bin = root.join("bin");
     fs::create_dir_all(&bin).unwrap();
@@ -1395,9 +1402,9 @@ fn keeps_an_unrecorded_checkout_with_work_of_its_own_without_fetching() {
     // As a checkout cloned by bake-test 0.4.0 and switched by hand.
     real_git(&path, &["config", "--unset", "bake-test.branch"]);
     real_git(&path, &["switch", "--quiet", "feature"]);
-    let kept = |work: &str| {
+    let kept = |downstream: &ExternalRepository, work: &str| {
         fs::write(&git_log, "").unwrap();
-        checkout(&context, &downstream).expect(work);
+        checkout(&context, downstream).expect(work);
         assert_eq!(
             real_git(&path, &["symbolic-ref", "--short", "HEAD"]),
             "feature",
@@ -1413,7 +1420,10 @@ fn keeps_an_unrecorded_checkout_with_work_of_its_own_without_fetching() {
 
     fs::write(path.join("feature.txt"), "mine\n").unwrap();
     real_git(&path, &["commit", "--quiet", "-am", "Mine."]);
-    kept("keep a checkout with a commit of its own on HEAD");
+    kept(
+        &downstream,
+        "keep a checkout with a commit of its own on HEAD",
+    );
     assert_eq!(
         fs::read_to_string(path.join("feature.txt")).unwrap(),
         "mine\n"
@@ -1424,15 +1434,39 @@ fn keeps_an_unrecorded_checkout_with_work_of_its_own_without_fetching() {
     fs::write(path.join("README.md"), "mine\n").unwrap();
     real_git(&path, &["commit", "--quiet", "-am", "Mine."]);
     real_git(&path, &["switch", "--quiet", "feature"]);
-    kept("keep a checkout whose local branch of the entry's has a commit of its own");
+    kept(
+        &downstream,
+        "keep a checkout whose local branch of the entry's has a commit of its own",
+    );
 
     real_git(
         &path,
         &["branch", "--quiet", "--force", "main", "origin/main"],
     );
     fs::write(path.join("notes.txt"), "notes\n").unwrap();
-    kept("keep a checkout with an untracked file");
+    kept(&downstream, "keep a checkout with an untracked file");
     fs::remove_file(path.join("notes.txt")).unwrap();
+
+    // A file of the user's that Git ignores here and the entry's branch tracks.
+    fs::create_dir_all(path.join("target")).unwrap();
+    fs::write(path.join("target/tracked"), "mine\n").unwrap();
+    downstream.branch = "tracked".to_owned();
+    kept(
+        &downstream,
+        "keep a checkout with an ignored file that the entry's branch tracks",
+    );
+    assert_eq!(
+        fs::read_to_string(path.join("target/tracked")).unwrap(),
+        "mine\n"
+    );
+    environment.set("BAKE_TEST_GIT_FAIL_SUBCOMMAND", "diff");
+    kept(
+        &downstream,
+        "keep a checkout whose files cannot be compared with the entry's branch",
+    );
+    environment.remove("BAKE_TEST_GIT_FAIL_SUBCOMMAND");
+    fs::remove_dir_all(path.join("target")).unwrap();
+    downstream.branch = "main".to_owned();
 
     // With nothing of its own in the way, it is fetched and moved.
     fs::write(&git_log, "").unwrap();
@@ -1441,6 +1475,25 @@ fn keeps_an_unrecorded_checkout_with_work_of_its_own_without_fetching() {
         real_git(&path, &["symbolic-ref", "--short", "HEAD"]),
         "main"
     );
+    assert!(
+        fs::read_to_string(&git_log)
+            .unwrap()
+            .lines()
+            .any(|call| call == "fetch")
+    );
+    // A tag the checkout already has is checked before fetching too, and moved to.
+    real_git(&path, &["config", "--unset", "bake-test.branch"]);
+    downstream.branch = "v1".to_owned();
+    checkout(&context, &downstream).expect("move to the tag");
+    assert_eq!(real_git(&path, &["tag", "--points-at", "HEAD"]), "v1");
+
+    // A name it has neither as a branch nor as a tag can only be looked up on origin.
+    real_git(&path, &["config", "--unset", "bake-test.branch"]);
+    downstream.branch = "missing".to_owned();
+    fs::write(&git_log, "").unwrap();
+    checkout(&context, &downstream).expect("keep a checkout whose entry names nothing");
+    assert_eq!(real_git(&path, &["tag", "--points-at", "HEAD"]), "v1");
+    assert_eq!(recorded(&path), None);
     assert!(
         fs::read_to_string(&git_log)
             .unwrap()

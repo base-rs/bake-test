@@ -21,7 +21,7 @@ pub(super) fn follow(checkout: &Path, configured: &str, own: &[&str]) -> Result<
     }
     let at = position(checkout)?;
     if !at.is(configured)
-        && let Err(error) = move_to(checkout, configured, &at, own)
+        && let Err(error) = move_to(checkout, configured, &at, own, recorded.is_none())
     {
         if recorded.is_some() {
             return Err(error);
@@ -49,7 +49,14 @@ pub(super) fn record(checkout: &Path, configured: &str) -> Result<()> {
     .map(drop)
 }
 
-fn move_to(checkout: &Path, configured: &str, at: &Position, own: &[&str]) -> Result<()> {
+/// Move `checkout` from `at` to `configured`, or refuse; `early` checks what its own refs can decide before fetching it, so that a checkout that records nothing, which is then kept as it is, is not fetched either.
+fn move_to(
+    checkout: &Path,
+    configured: &str,
+    at: &Position,
+    own: &[&str],
+    early: bool,
+) -> Result<()> {
     let moving = || {
         format!(
             "{} is {}, but Cargo.toml lists {configured:?}",
@@ -106,22 +113,17 @@ fn move_to(checkout: &Path, configured: &str, at: &Position, own: &[&str]) -> Re
         }
     }
     if !others.is_empty() {
-        let more = others.len().saturating_sub(10);
-        others.truncate(10);
-        if more > 0 {
-            others.push(format!("and {more} more"));
-        }
         return Err(Error::new(format!(
             "{}, and it has changes the task did not make: {}; commit or discard them, {keep}",
             moving(),
-            others.join(", ")
+            listed(others)
         )));
     }
 
     let branch = format!("refs/remotes/origin/{configured}");
     let local = format!("refs/heads/{configured}");
     let local_label = format!("branch {configured:?}");
-    let published = |revision: &str, label: &str| -> Result<()> {
+    let published = |revision: &str, label: &str, origin: &str| -> Result<()> {
         let commits = git(
             checkout,
             &[
@@ -136,7 +138,7 @@ fn move_to(checkout: &Path, configured: &str, at: &Position, own: &[&str]) -> Re
         .map_err(failed)?;
         if commits.trim() != "0" {
             return Err(Error::new(format!(
-                "{}, and {label} has commits that no branch on origin or tag holds ({}); push or move them, {keep}",
+                "{}, and {label} has commits that no branch {origin} or tag holds ({}); push or move them, {keep}",
                 moving(),
                 commits.trim()
             )));
@@ -160,17 +162,32 @@ fn move_to(checkout: &Path, configured: &str, at: &Position, own: &[&str]) -> Re
         )))
     };
     // A branch whose local branch, if any, is reset, and which is tracked.
-    let branch_checks = || -> Result<()> {
+    let branch_checks = |origin: &str| -> Result<()> {
         if exists(checkout, &local) {
-            published(&local, &local_label)?;
+            published(&local, &local_label, origin)?;
         }
         trackable()
     };
+    let tag = format!("refs/tags/{configured}");
 
-    // Everything the checkout's own refs can decide is checked before fetching, so that a checkout kept for any of it, as one that records nothing is, is not fetched. Whether `configured` is a branch on origin, which makes the local branch and the refspecs matter, is known before fetching only when the checkout already has origin's branch; otherwise the fetch decides, below.
-    published("HEAD", "HEAD")?;
-    if exists(checkout, &branch) {
-        branch_checks()?;
+    // Everything the checkout's own refs can decide, checked before fetching. What `configured` is, a branch on origin, which makes the local branch and the refspecs matter, or a tag, is known before fetching only when the checkout already has origin's branch or the tag; otherwise only the checks below decide.
+    if early {
+        let fetched = "on origin, as last fetched,";
+        published("HEAD", "HEAD", fetched)?;
+        let known = if exists(checkout, &branch) {
+            branch_checks(fetched)?;
+            Some(&branch)
+        } else {
+            exists(checkout, &tag).then_some(&tag)
+        };
+        if let Some(known) = known {
+            unignored(checkout, known).map_err(failed)?.map_or(Ok(()), |paths| {
+                Err(Error::new(format!(
+                    "{}, and it has files Git ignores here that {configured:?} tracks: {paths}; move or remove them, {keep}",
+                    moving()
+                )))
+            })?;
+        }
     }
 
     // Branches only, whatever the configured refspecs, so that pruning never removes a tag, which may be all that holds a commit, and every branch on origin is fetched.
@@ -192,7 +209,6 @@ fn move_to(checkout: &Path, configured: &str, at: &Position, own: &[&str]) -> Re
             moving()
         ))
     })?;
-    let tag = format!("refs/tags/{configured}");
     let target = if exists(checkout, &branch) {
         Target::Branch(branch.clone())
     } else if exists(checkout, &tag) {
@@ -201,10 +217,10 @@ fn move_to(checkout: &Path, configured: &str, at: &Position, own: &[&str]) -> Re
         return Err(no_target());
     };
 
-    // Again, as pruning may have removed a branch that held a commit, and origin's refs now say what `configured` is.
-    published("HEAD", "HEAD")?;
+    // Again, or for the first time, as pruning may have removed a branch that held a commit, and origin's refs now say what `configured` is. A file Git ignores that the target tracks stops the switch below.
+    published("HEAD", "HEAD", "on origin")?;
     if matches!(target, Target::Branch(_)) {
-        branch_checks()?;
+        branch_checks("on origin")?;
     }
 
     let mut commands = Vec::new();
@@ -393,6 +409,51 @@ pub(super) fn differs_only_by_task_patches(
         table.set_implicit(committed.is_implicit());
     }
     current.to_string() == committed.to_string()
+}
+
+/// The files that `target` adds to what `HEAD` tracks and that are in the checkout already, which Git therefore ignores here, listed as in [`listed`], or `None`; the task's own `Cargo.lock` is not counted, nor a directory that holds files `HEAD` tracks and `target` does not.
+fn unignored(checkout: &Path, target: &str) -> Result<Option<String>> {
+    let changes = git(
+        checkout,
+        &[
+            "diff",
+            "--name-status",
+            "--no-renames",
+            "-z",
+            "HEAD",
+            target,
+        ],
+    )?;
+    let fields: Vec<&str> = changes.split('\0').collect();
+    let pairs: Vec<(&str, &str)> = fields
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[status, path]| (*status, *path))
+        .collect();
+    let in_the_way: Vec<String> = pairs
+        .iter()
+        .filter(|(status, path)| {
+            *status == "A"
+                && *path != "Cargo.lock"
+                && checkout.join(path).symlink_metadata().is_ok()
+                && !pairs
+                    .iter()
+                    .any(|(status, other)| *status == "D" && other.starts_with(&format!("{path}/")))
+        })
+        .map(|(_, path)| format!("{path:?}"))
+        .collect();
+    Ok((!in_the_way.is_empty()).then(|| listed(in_the_way)))
+}
+
+/// `items` joined with commas, the first 10 of them and how many more.
+fn listed(mut items: Vec<String>) -> String {
+    let more = items.len().saturating_sub(10);
+    items.truncate(10);
+    if more > 0 {
+        items.push(format!("and {more} more"));
+    }
+    items.join(", ")
 }
 
 /// `value` as one word for a POSIX shell, quoted unless it needs no quoting.
