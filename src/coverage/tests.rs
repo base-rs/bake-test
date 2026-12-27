@@ -425,6 +425,9 @@ fn leaves_lifetimes_and_labels_as_code_and_skips_character_literals() {
 
     assert_eq!(ranges.len(), 1);
     assert_eq!(&source[ranges[0].clone()], "unreachable!(\"')\")");
+    // Read as a literal from `'a` to the comment's quote, the macro would be missed.
+    let source = "fn f<'a, 'b>(x: &'a u8) { unreachable!() } // '";
+    assert_eq!(find_unreachable_macros(source).len(), 1);
     // A quote at the end of the text, or before a line break, starts no literal.
     assert!(find_unreachable_macros("'").is_empty());
     assert!(find_unreachable_macros("'\\\nunreachable!()").len() == 1);
@@ -453,12 +456,27 @@ fn finds_functions_whose_body_is_only_an_empty_match_on_self() {
         "extern fn default_abi(self) { match self {} }",
         "default fn specialized(self) { match self {} }",
         "fn r#match(self) { match self {} }",
+        "$vis fn templated(self) { match self {} }",
+        "$ vis fn spaced_template(self) { match self {} }",
+        "$vis fn $name(self) -> impl Future<Output = u32> { async move { match self {} } }",
         "fn stream<'a, F: Fn() -> u8>(self, _: &'a [u8; { 2 }], _: F) -> Result<(), [u8; 4]>\n    where\n        F: 'a,\n    {\n        async move { match self {} }\n    }",
         "fn commented(self) /* before */ {\n    // The type has no values.\n    async /* a */ move /* b */ {\n        /* c */ match /* d */ * /* e */ self /* f */ { /* g */ } // h\n    } // i\n}",
     ] {
         let source = format!("#[inline]\n{function}\n");
         assert_eq!(uninhabited(&source), [function], "{source}");
     }
+
+    // Without a metavariable's name, or inside a repetition, the function starts at `fn`.
+    for source in [
+        "$ 1 fn found(self) { match self {} }",
+        "$(fn found(self) { match self {} })*",
+    ] {
+        assert_eq!(uninhabited(source), ["fn found(self) { match self {} }"]);
+    }
+    assert_eq!(
+        uninhabited("macro_rules! never { ($name:ident) => { fn $name(self) { match self {} } } }"),
+        ["fn $name(self) { match self {} }"]
+    );
 
     let source = "impl Stream for Never {\n    #[allow(clippy::manual_async_fn)]\n    fn first(self) { match self {} }\n    fn second(&self) { match *self {} }\n}\n";
     assert_eq!(
@@ -501,11 +519,11 @@ fn measures_functions_that_do_more_than_an_empty_match_on_self() {
         // No function, or no body.
         "let pointer: fn(Never) = |never| match never {};\n",
         "trait Stream { fn stream(self) -> [u8; 2]; }\nfn other() { match value {} }\n",
-        "macro_rules! never { ($name:ident) => { fn $name(self) { match self {} } } }\n",
         "m!(fn name) { match self {} }\n",
         "m! { fn name } { match self {} }\n",
         "m!(fn 1) { match self {} }\n",
         "m!(fn r#) { match self {} }\n",
+        "m!(fn $) { match self {} }\n",
         "pub struct S;\npub(crate) const X: u8 = 1;\nextern \"C\" { fn f(); }\nunsafe { work() }\n",
         "r#fn name(self) { match self {} }\n",
         "fn",

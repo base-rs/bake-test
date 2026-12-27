@@ -544,7 +544,13 @@ fn uninhabited_function_end(source: &str, index: usize) -> Option<usize> {
     }
 
     let mut cursor = index;
-    if let Some(next) = keyword(source, cursor, "pub") {
+    // A macro template's `$vis` stands for the visibility, and LLVM starts the entry region there.
+    if source.as_bytes().get(cursor) == Some(&b'$') {
+        cursor = skip_trivia(
+            source,
+            identifier_end(source, skip_trivia(source, cursor + 1))?,
+        );
+    } else if let Some(next) = keyword(source, cursor, "pub") {
         cursor = skip_trivia(source, next);
         if source.as_bytes().get(cursor) == Some(&b'(') {
             cursor = skip_trivia(source, matching_group_end(source, cursor, b'('));
@@ -568,6 +574,10 @@ fn uninhabited_function_end(source: &str, index: usize) -> Option<usize> {
         }
     }
     cursor = skip_trivia(source, keyword(source, cursor, "fn")?);
+    // The name, or in a macro template, the metavariable that stands for it.
+    if source.as_bytes().get(cursor) == Some(&b'$') {
+        cursor = skip_trivia(source, cursor + 1);
+    }
     cursor = identifier_end(source, cursor)?;
 
     let body = signature_end(source, cursor)?;
@@ -589,7 +599,7 @@ fn uninhabited_function_end(source: &str, index: usize) -> Option<usize> {
     Some(cursor + 1)
 }
 
-/// The offset of the opening brace of the body of the function whose signature continues at `index`, or `None` if it has none, as in a trait's declaration; braces inside parentheses or brackets, such as in an array length, are skipped.
+/// The offset of the opening brace of the body of the function whose signature continues at `index`, or `None` if it has none, as in a trait's declaration; braces inside parentheses or brackets, such as in an array length, are skipped. Angle brackets are not tracked, as `->` and comparisons make them ambiguous, so a brace at the top level of a generic argument, as in `-> A<{ 1 }>`, is taken for the body, which then does not match: the function is measured, never wrongly excluded. Likewise only ASCII whitespace counts between tokens.
 fn signature_end(source: &str, mut index: usize) -> Option<usize> {
     let mut depth = 0usize;
     while index < source.len() {
