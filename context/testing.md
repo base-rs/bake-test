@@ -202,6 +202,8 @@ Filter both `push` and `pull_request` to `main`. Pull request updates then run t
 
 Every step of these workflows has a timeout, so that a step that stalls, such as an install or a download, fails in minutes rather than at its job's timeout, and a re-run handles a transient failure: 5 minutes, or 10 for the coverage run, which takes longer as a project grows. Give each step that a project adds a timeout too: 5 minutes, or 10 where its slowest recent duration leaves too little margin under 5.
 
+The canonical workflow runs on Linux. Add a macOS or Windows job or matrix entry only for code that runs only there, such as a kqueue backend, a platform API, or `cfg(windows)` path handling, and write a comment beside each such entry that says what it covers, for example `# macOS: the kqueue backend runs only there.` When replacing a repository's `test.yml` with this block, keep those entries and their comments.
+
 ```yaml
 name: Test
 
