@@ -2,8 +2,8 @@
 // Copyright, 2026, by Samuel Williams.
 
 use super::{
-    CoverageReport, Position, SourceRegion, compare_regions, find_unreachable_macros,
-    resolve_source_path, summarize,
+    CoverageReport, Position, SourceRegion, compare_regions, find_uninhabited_functions,
+    find_unreachable_macros, resolve_source_path, summarize,
 };
 use crate::exclusions::Exclusion;
 use crate::test_support::TemporaryDirectory;
@@ -416,6 +416,249 @@ fn skips_comments_and_string_and_character_literals() {
         &source[ranges[0].clone()],
         "unreachable /* comment */ ! { call(\"}\") }"
     );
+}
+
+#[test]
+fn leaves_lifetimes_and_labels_as_code_and_skips_character_literals() {
+    let source = "fn f<'a>(x: &'a u8) -> &'a u8 { 'outer: loop { let c = ['\\'', '\\u{e9}', 'é', b'\\\\']; unreachable!(\"')\") } }";
+    let ranges = find_unreachable_macros(source);
+
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(&source[ranges[0].clone()], "unreachable!(\"')\")");
+    // A quote at the end of the text, or before a line break, starts no literal.
+    assert!(find_unreachable_macros("'").is_empty());
+    assert!(find_unreachable_macros("'\\\nunreachable!()").len() == 1);
+}
+
+/// The single uninhabited function found in `source`, as its text.
+fn uninhabited(source: &str) -> Vec<&str> {
+    find_uninhabited_functions(source)
+        .into_iter()
+        .map(|range| &source[range])
+        .collect()
+}
+
+#[test]
+fn finds_functions_whose_body_is_only_an_empty_match_on_self() {
+    for function in [
+        "fn plain(self) -> u32 { match self {} }",
+        "fn by_reference(&self) -> u32 { match *self {} }",
+        "fn spaced(&mut self) { match * self { } }",
+        "fn later(self) -> impl Future<Output = ()> { async { match self {} } }",
+        "fn moved(self) -> impl Future<Output = ()> { async move { match self {} } }",
+        "pub fn public(self) { match self {} }",
+        "pub(crate) async fn crate_visible(self) { match self {} }",
+        "pub(in crate::body) const unsafe extern \"C\" fn qualified(self) { match self {} }",
+        "unsafe extern r\"C\" fn raw_abi(self) { match self {} }",
+        "extern fn default_abi(self) { match self {} }",
+        "default fn specialized(self) { match self {} }",
+        "fn r#match(self) { match self {} }",
+        "fn stream<'a, F: Fn() -> u8>(self, _: &'a [u8; { 2 }], _: F) -> Result<(), [u8; 4]>\n    where\n        F: 'a,\n    {\n        async move { match self {} }\n    }",
+        "fn commented(self) /* before */ {\n    // The type has no values.\n    async /* a */ move /* b */ {\n        /* c */ match /* d */ * /* e */ self /* f */ { /* g */ } // h\n    } // i\n}",
+    ] {
+        let source = format!("#[inline]\n{function}\n");
+        assert_eq!(uninhabited(&source), [function], "{source}");
+    }
+
+    let source = "impl Stream for Never {\n    #[allow(clippy::manual_async_fn)]\n    fn first(self) { match self {} }\n    fn second(&self) { match *self {} }\n}\n";
+    assert_eq!(
+        uninhabited(source),
+        [
+            "fn first(self) { match self {} }",
+            "fn second(&self) { match *self {} }"
+        ]
+    );
+}
+
+#[test]
+fn measures_functions_that_do_more_than_an_empty_match_on_self() {
+    for source in [
+        // Another value, a path into `self`, or another expression.
+        "fn other(self, never: Never) { match never {} }",
+        "fn field(self) { match self.0 {} }",
+        "fn twice(&&self) { match **self {} }",
+        "fn grouped(self) { match (self) {} }",
+        "fn named(self) { match selfish {} }",
+        "fn mismatched(self) { matches self {} }",
+        // Arms, or more than the match.
+        "fn arms(self) -> u32 { match self { _ => 1 } }",
+        "fn before(self) { let _ = 1; match self {} }",
+        "fn after(self) { match self {}; }",
+        "fn block_after(self) { async move { match self {} }; }",
+        "fn more_in_block(self) { async { work(); match self {} } }",
+        "fn other_block(self) { async { 1 } }",
+        "fn extra_in_block(self) { async { match self {} work() } }",
+        "fn unsafe_block(self) { unsafe { match self {} } }",
+        "fn closure(self) { async || { match self {} } }",
+        // The match inside a larger body.
+        "fn larger(self) { if ready() { match self {} } }",
+        "fn nested(self) { { match self {} } }",
+        // Text that only looks like it.
+        "// fn commented(self) { match self {} }\n",
+        "/* fn commented(self) { match self {} } */\n",
+        "let text = \"fn quoted(self) { match self {} }\";\n",
+        "let text = r#\"fn raw(self) { match self {} }\"#;\n",
+        // No function, or no body.
+        "let pointer: fn(Never) = |never| match never {};\n",
+        "trait Stream { fn stream(self) -> [u8; 2]; }\nfn other() { match value {} }\n",
+        "macro_rules! never { ($name:ident) => { fn $name(self) { match self {} } } }\n",
+        "m!(fn name) { match self {} }\n",
+        "m! { fn name } { match self {} }\n",
+        "m!(fn 1) { match self {} }\n",
+        "m!(fn r#) { match self {} }\n",
+        "pub struct S;\npub(crate) const X: u8 = 1;\nextern \"C\" { fn f(); }\nunsafe { work() }\n",
+        "r#fn name(self) { match self {} }\n",
+        "fn",
+        "fn name(self)",
+    ] {
+        assert!(uninhabited(source).is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn excludes_the_regions_of_uninhabited_functions_and_counts_them() {
+    let directory = TemporaryDirectory::new();
+    let source = "impl Stream for Never {\n    fn stream(self) -> u32 {\n        async move { match self {} }\n    }\n}\n\nimpl Never {\n    pub fn other(&self) -> u32 { match *self {} }\n}\n\nfn work() {\n    run();\n    unreachable!(\"never\");\n}\n";
+    let path = source_path(&directory, source);
+    let stream = source.find("fn stream").expect("stream");
+    let stream_end = source.find("}\n}\n\nimpl Never").expect("stream's end") + 1;
+    let report = report(
+        &path,
+        vec![
+            function(
+                &path,
+                vec![
+                    region_for(source, "fn stream(self) -> u32", 0),
+                    region_for_range(source, stream_end - 1, stream_end, 0),
+                    // Two instantiations, counted as one function.
+                    region_for_range(source, stream, stream_end, 0),
+                ],
+            ),
+            function(
+                &path,
+                vec![region_for(source, "pub fn other(&self) -> u32", 0)],
+            ),
+            function(
+                &path,
+                vec![
+                    region_for(source, "run()", 1),
+                    region_for(source, "unreachable!", 0),
+                ],
+            ),
+        ],
+    );
+
+    let summary = summarize(&report, directory.path(), &[]).expect("summarize coverage");
+
+    assert!(summary.is_complete());
+    assert_eq!(summary.measured_regions, 1);
+    assert_eq!(summary.excluded_unreachable_regions, 1);
+    assert_eq!(summary.excluded_uninhabited_functions, 2);
+    assert_eq!(
+        summary.success_message(),
+        "Region coverage passed: 1/1 measured source regions covered (excluded: 1 unreachable regions, 2 uninhabited functions)"
+    );
+}
+
+#[test]
+fn measures_regions_outside_an_uninhabited_function() {
+    let directory = TemporaryDirectory::new();
+    let source = "impl Never {\n    #[inline]\n    pub fn never(self) { match self {} }\n}\nfn work() { run(); }\n";
+    let path = source_path(&directory, source);
+    let start = source.find("pub fn never").expect("never");
+    let end = source.find("}\n}\n").expect("never's end") + 1;
+    let report = report(
+        &path,
+        vec![function(
+            &path,
+            vec![
+                region_for(source, "pub fn never(self)", 0),
+                // From the attribute, or one byte past the body: outside the function.
+                region_for(source, "#[inline]\n    pub fn never(self)", 0),
+                region_for_range(source, start, end + 1, 0),
+                region_for(source, "run()", 0),
+            ],
+        )],
+    );
+
+    let summary = summarize(&report, directory.path(), &[]).expect("summarize coverage");
+
+    assert_eq!(summary.excluded_uninhabited_functions, 1);
+    assert_eq!(summary.measured_regions, 3);
+    assert_eq!(summary.uncovered_regions.len(), 3);
+    assert!(summary.failure_message().starts_with(
+        "region coverage is 0/3 measured source regions (excluded: 0 unreachable regions, 1 uninhabited function); 3 source regions remain uncovered"
+    ));
+}
+
+/// The regions cargo-llvm-cov 0.9.1 reported, with rustc 1.100.1, for this source, where `run` instantiates `stream` for `Never` and a test calls `run` without one; `plain` has no regions at all.
+#[test]
+fn excludes_the_regions_llvm_reports_for_uninhabited_functions() {
+    let directory = TemporaryDirectory::new();
+    let source = "use std::future::Future;
+
+pub enum Never {}
+
+pub trait Stream {
+    fn stream<'a, F: Fn() -> u8>(self, f: F) -> impl Future<Output = u32> + 'a
+    where
+        Self: 'a;
+}
+
+impl Stream for Never {
+    #[allow(clippy::manual_async_fn)]
+    fn stream<'a, F: Fn() -> u8>(self, _f: F) -> impl Future<Output = u32> + 'a
+    where
+        Self: 'a,
+    {
+        // The compiler proves this cannot run.
+        async move {
+            /* nothing */ match self { }
+        }
+    }
+}
+
+impl Never {
+    pub unsafe extern \"C\" fn plain(self) -> u32 { match self {} }
+
+    pub async fn later(&self) -> u32 {
+        match * self {}
+    }
+
+    pub fn boxed(self: Box<Self>) -> impl Future<Output = ()> {
+        async { match *self {} }
+    }
+}
+
+pub async fn run<S: Stream>(value: Option<S>) -> u32 {
+    match value {
+        Some(s) => s.stream(|| 1).await,
+        None => 0,
+    }
+}
+";
+    let path = source_path(&directory, source);
+    let regions = |regions: &[[u64; 5]]| {
+        regions
+            .iter()
+            .map(|[a, b, c, d, count]| json!([a, b, c, d, count, 0, 0, 0]))
+            .collect::<Vec<_>>()
+    };
+    let report = report(
+        &path,
+        vec![
+            function(&path, regions(&[[36, 1, 36, 53, 1]])),
+            function(&path, regions(&[[13, 5, 15, 18, 0], [21, 5, 21, 6, 0]])),
+            function(&path, regions(&[[31, 5, 31, 62, 0], [33, 5, 33, 6, 0]])),
+            function(&path, regions(&[[27, 5, 27, 37, 0]])),
+        ],
+    );
+
+    let summary = summarize(&report, directory.path(), &[]).expect("summarize coverage");
+
+    assert!(summary.is_complete());
+    assert_eq!(summary.measured_regions, 1);
+    assert_eq!(summary.excluded_uninhabited_functions, 3);
 }
 
 #[test]

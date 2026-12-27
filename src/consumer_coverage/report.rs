@@ -326,7 +326,7 @@ struct Tally<'a> {
     not_built: Vec<&'a SourceRegion>,
 }
 
-/// Compare this workspace's own regions with each consumer's, among the files the workspace's own report measures, leaving out excluded files and regions inside `unreachable!()`.
+/// Compare this workspace's own regions with each consumer's, among the files the workspace's own report measures, leaving out excluded files, regions inside `unreachable!()`, and uninhabited functions.
 pub(crate) fn compare(
     root: &Path,
     workspace: Regions,
@@ -474,7 +474,7 @@ pub(crate) fn compare(
     Ok(coverage)
 }
 
-/// The regions in measured files, without those inside `unreachable!()`.
+/// The regions in measured files, without those inside `unreachable!()` or an uninhabited function.
 fn retain(
     regions: HashMap<SourceRegion, RegionState>,
     measured: &HashSet<PathBuf>,
@@ -489,7 +489,7 @@ fn retain(
             sources.insert(region.path.clone(), SourceFile::read(&region.path)?);
         }
         let source = &sources[&region.path];
-        if !source.is_unreachable(&source.span(&region)?) {
+        if !source.is_excluded(&source.span(&region)?) {
             retained.insert(region, state);
         }
     }
