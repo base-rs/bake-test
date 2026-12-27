@@ -314,7 +314,7 @@ fn recorded(path: &std::path::Path) -> Option<String> {
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(path)
-        .args(["config", "--get", "bake-test.branch"])
+        .args(["config", "--local", "--get", "bake-test.branch"])
         .output()
         .expect("run Git");
     output
@@ -441,7 +441,7 @@ fn follows_a_changed_branch_or_tag_when_reusing_a_checkout() {
         .expect_err("a checkout that must move cannot be fetched")
         .to_string();
     assert!(
-        error.contains("is detached at v1, but Cargo.toml lists \"main\", and fetching it failed, so it cannot be moved there: git fetch --quiet --prune --no-prune-tags --tags origin failed in"),
+        error.contains("is detached at v1, but Cargo.toml lists \"main\", and fetching it failed, so it cannot be moved there: git fetch --quiet --prune --no-prune-tags --tags origin +refs/heads/*:refs/remotes/origin/* failed in"),
         "{error}"
     );
     fs::rename(&moved, &origin).unwrap();
@@ -483,7 +483,7 @@ fn refuses_to_move_a_checkout_with_changes_or_commits_of_its_own() {
     assert_eq!(
         refused(&downstream),
         format!(
-            "{moving}, and it has changes the task did not make: M \"README.md\", ?? \"notes.txt\"; commit or discard them, or move the directory, before running again"
+            "{moving}, and it has changes the task did not make: M \"README.md\", ?? \"notes.txt\"; commit or discard them, move the directory, or run `git config bake-test.branch feature` in it to keep it where it is, before running again"
         )
     );
     assert_eq!(
@@ -513,7 +513,7 @@ fn refuses_to_move_a_checkout_with_changes_or_commits_of_its_own() {
     assert_eq!(
         refused(&downstream),
         format!(
-            "{moving}, and HEAD has commits that no branch on origin or tag holds (1); push or move them, or move the directory, before running again"
+            "{moving}, and HEAD has commits that no branch on origin or tag holds (1); push or move them, move the directory, or run `git config bake-test.branch feature` in it to keep it where it is, before running again"
         )
     );
     real_git(&path, &["reset", "--quiet", "--hard", "origin/main"]);
@@ -594,7 +594,7 @@ fn reports_git_startup_errors_when_reading_where_a_checkout_is() {
     assert_eq!(
         error,
         format!(
-            "could not run git for-each-ref --points-at=HEAD --format=%(refname:lstrip=2) refs/tags/ in {}: No such file or directory (os error 2)",
+            "could not run git config --local --get bake-test.branch in {}: No such file or directory (os error 2)",
             temporary_directory.path().display()
         )
     );
@@ -661,7 +661,7 @@ fn reports_git_failures_while_moving_a_checkout() {
 
     // A manifest whose committed version cannot be read counts as changed by someone else.
     crate::manifest::patch_checkout(&path, std::slice::from_ref(&local)).unwrap();
-    environment.set("BAKE_TEST_GIT_FAIL_SUBCOMMAND", "show");
+    environment.set("BAKE_TEST_GIT_FAIL_SUBCOMMAND", "cat-file");
     assert!(
         checkout(&context, &downstream)
             .expect_err("an unreadable committed manifest should refuse the move")
@@ -684,6 +684,40 @@ fn reports_git_failures_while_moving_a_checkout() {
     assert_eq!(
         real_git(&path, &["symbolic-ref", "--short", "HEAD"]),
         "feature"
+    );
+
+    // A move whose record cannot be written is recorded by the next run, which finds the checkout there.
+    environment.set("BAKE_TEST_GIT_FAIL_SUBCOMMAND", "config --replace-all");
+    downstream.branch = "v1".to_owned();
+    checkout(&context, &downstream).expect_err("the record cannot be written");
+    assert_eq!(real_git(&path, &["tag", "--points-at", "HEAD"]), "v1");
+    assert_eq!(recorded(&path).as_deref(), Some("feature"));
+    environment.remove("BAKE_TEST_GIT_FAIL_SUBCOMMAND");
+    let git_log = root.join("git.log");
+    environment.set("BAKE_TEST_GIT_LOG", &git_log);
+    checkout(&context, &downstream).expect("record the move");
+    assert_eq!(recorded(&path).as_deref(), Some("v1"));
+    assert!(
+        !fs::read_to_string(&git_log).unwrap().contains("fetch"),
+        "a checkout already there is not fetched"
+    );
+
+    // With the entry unchanged, the task reads the origin and the record, and nothing else.
+    fs::write(&git_log, "").unwrap();
+    checkout(&context, &downstream).expect("keep the checkout");
+    assert_eq!(fs::read_to_string(&git_log).unwrap(), "remote\nconfig\n");
+
+    // The tags of a detached checkout cannot be read.
+    environment.set("BAKE_TEST_GIT_FAIL_SUBCOMMAND", "for-each-ref");
+    downstream.branch = "feature".to_owned();
+    assert_eq!(
+        checkout(&context, &downstream)
+            .expect_err("the tags cannot be read")
+            .to_string(),
+        format!(
+            "git for-each-ref --points-at=HEAD --format=%(refname:lstrip=2) refs/tags/ failed in {}: fake for-each-ref failure",
+            path.display()
+        )
     );
 }
 
@@ -771,6 +805,47 @@ fn compares_where_a_checkout_is_when_nothing_is_recorded() {
         "main"
     );
     assert_eq!(recorded(&path).as_deref(), Some("main"));
+
+    // With nothing recorded, a checkout that cannot be moved is kept as it is, as bake-test 0.4.0 kept it.
+    real_git(&path, &["config", "--unset", "bake-test.branch"]);
+    real_git(&path, &["switch", "--quiet", "feature"]);
+    fs::write(path.join("feature.txt"), "edited\n").unwrap();
+    checkout(&context, &downstream).expect("keep a checkout that cannot be moved");
+    assert_eq!(
+        real_git(&path, &["symbolic-ref", "--short", "HEAD"]),
+        "feature"
+    );
+    assert_eq!(
+        fs::read_to_string(path.join("feature.txt")).unwrap(),
+        "edited\n"
+    );
+    assert_eq!(recorded(&path), None);
+    // Recording the entry's branch keeps it there for good.
+    real_git(&path, &["config", "bake-test.branch", "main"]);
+    checkout(&context, &downstream).expect("keep a checkout that records the entry");
+    assert_eq!(
+        fs::read_to_string(path.join("feature.txt")).unwrap(),
+        "edited\n"
+    );
+    real_git(&path, &["checkout", "--quiet", "--", "feature.txt"]);
+
+    // Git variables naming another repository, as a hook sets, do not turn the task on it.
+    let mut downstream = downstream;
+    downstream.branch = "locked".to_owned();
+    environment.set("GIT_DIR", origin.join(".git"));
+    environment.set("GIT_INDEX_FILE", origin.join(".git/index"));
+    checkout(&context, &downstream).expect("move the checkout, not the origin");
+    environment.remove("GIT_DIR");
+    environment.remove("GIT_INDEX_FILE");
+    assert_eq!(
+        real_git(&path, &["symbolic-ref", "--short", "HEAD"]),
+        "locked"
+    );
+    assert_eq!(
+        real_git(&origin, &["symbolic-ref", "--short", "HEAD"]),
+        "main"
+    );
+    assert_eq!(real_git(&origin, &["status", "--porcelain"]), "");
 }
 
 #[cfg(unix)]
@@ -924,6 +999,10 @@ fn keeps_local_tags_and_reads_tags_whatever_the_git_configuration() {
     let mut downstream = repository("downstream", origin.to_str().unwrap());
     downstream.branch = "light".to_owned();
     let path = checkout(&context, &downstream).expect("clone the lightweight tag");
+    // A refspec for tags would have `--prune` remove local ones.
+    environment.set("GIT_CONFIG_COUNT", "3");
+    environment.set("GIT_CONFIG_KEY_2", "remote.origin.fetch");
+    environment.set("GIT_CONFIG_VALUE_2", "+refs/tags/*:refs/tags/*");
 
     // The entry changes to the other tag the checkout is at: only the record changes, offline.
     let moved = root.join("origin-moved");
@@ -968,7 +1047,7 @@ fn prunes_deleted_branches_and_resets_a_lagging_local_branch() {
             .expect_err("a commit that only a deleted branch held should stop the move")
             .to_string(),
         format!(
-            "{} is on branch \"gone\", but Cargo.toml lists \"main\", and HEAD has commits that no branch on origin or tag holds (1); push or move them, or move the directory, before running again",
+            "{} is on branch \"gone\", but Cargo.toml lists \"main\", and HEAD has commits that no branch on origin or tag holds (1); push or move them, move the directory, or run `git config bake-test.branch main` in it to keep it where it is, before running again",
             path.display()
         )
     );
@@ -1001,6 +1080,94 @@ fn prunes_deleted_branches_and_resets_a_lagging_local_branch() {
         .to_string();
     assert!(
         error.contains("changes the task did not make: R \"OTHER.md\";"),
+        "{error}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn recognizes_the_tasks_patch_in_a_table_only_sub_tables_declared() {
+    let temporary_directory = TemporaryDirectory::new();
+    let root = temporary_directory.path();
+    let local = local_package(root);
+    let path = root.join("external/downstream");
+    fs::create_dir_all(&path).unwrap();
+    let committed = "[package]\nname = \"downstream\"\nversion = \"0.1.0\"\n\n[patch.crates-io.other]\ngit = \"https://example.invalid/other\"\n";
+    fs::write(path.join("Cargo.toml"), committed).unwrap();
+    crate::manifest::patch_checkout(&path, std::slice::from_ref(&local)).unwrap();
+    let current = fs::read_to_string(path.join("Cargo.toml")).unwrap();
+    assert!(
+        current.contains("local = { path = \"../../local\" }"),
+        "{current}"
+    );
+    assert!(super::branch::differs_only_by_task_patches(
+        committed,
+        &current,
+        &|name, _| name == "local"
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn moves_a_checkout_whose_line_endings_git_converts() {
+    let temporary_directory = TemporaryDirectory::new();
+    let environment = git_environment();
+    environment.set("GIT_CONFIG_COUNT", "1");
+    environment.set("GIT_CONFIG_KEY_0", "core.autocrlf");
+    environment.set("GIT_CONFIG_VALUE_0", "true");
+    let root = temporary_directory.path();
+    let origin = origin_repository(root);
+    let local = local_package(root);
+    let context = Registry::new().context(root);
+    let mut downstream = repository("downstream", origin.to_str().unwrap());
+    let path = checkout(&context, &downstream).expect("clone main");
+    assert!(
+        fs::read_to_string(path.join("Cargo.toml"))
+            .unwrap()
+            .contains("\r\n")
+    );
+    crate::manifest::patch_checkout(&path, std::slice::from_ref(&local)).unwrap();
+    downstream.branch = "feature".to_owned();
+    checkout(&context, &downstream).expect("move to feature");
+    assert_eq!(
+        real_git(&path, &["symbolic-ref", "--short", "HEAD"]),
+        "feature"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn reports_a_record_that_cannot_be_read_and_lists_a_few_changes() {
+    let temporary_directory = TemporaryDirectory::new();
+    let environment = git_environment();
+    let root = temporary_directory.path();
+    let outside = root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    environment.set("GIT_CEILING_DIRECTORIES", root);
+    let error = super::branch::follow(&outside, "main", &[])
+        .expect_err("a directory outside any repository has no configuration of its own")
+        .to_string();
+    assert!(
+        error.starts_with(&format!(
+            "git config --local --get bake-test.branch failed in {}: ",
+            outside.display()
+        )),
+        "{error}"
+    );
+
+    let origin = origin_repository(root);
+    let context = Registry::new().context(root);
+    let mut downstream = repository("downstream", origin.to_str().unwrap());
+    let path = checkout(&context, &downstream).expect("clone main");
+    for number in 0..12 {
+        fs::write(path.join(format!("new-{number:02}")), "new\n").unwrap();
+    }
+    downstream.branch = "feature".to_owned();
+    let error = checkout(&context, &downstream)
+        .expect_err("untracked files should stop the move")
+        .to_string();
+    assert!(
+        error.contains("?? \"new-09\", and 2 more; commit or discard them"),
         "{error}"
     );
 }

@@ -5,7 +5,7 @@
 
 use bake::{Error, Result};
 use std::path::{Component, Path};
-use std::process::Command;
+use std::process::Output;
 use toml_edit::{DocumentMut, Item};
 
 /// The key in a checkout's Git configuration that records the entry's `branch` the checkout last followed.
@@ -13,17 +13,36 @@ const RECORD: &str = "bake-test.branch";
 
 /// Follow a change to the entry's `branch` in the reused `checkout`: when `configured` is the branch or tag recorded at the last clone or move, leave the checkout as it is, wherever its user has switched it; otherwise, or when nothing is recorded, move it to `configured` unless it is already there, and record `configured`.
 ///
-/// Both are read locally, so a checkout whose entry has not changed is neither fetched nor changed. Moving it discards only the changes the tasks make themselves, the patch in the root `Cargo.toml` and the root `Cargo.lock`, which the task then makes again; it refuses, naming what is in the way, when the checkout has any other change, untracked files, or commits that are not on `origin`. `own` names this workspace's packages, which the task patches in.
+/// Both are read locally, so a checkout whose entry has not changed is neither fetched nor changed. Moving it discards only the changes the tasks make themselves, the patch in the root `Cargo.toml` and the root `Cargo.lock`, which the task then makes again; it refuses, naming what is in the way, when the checkout has any other change, untracked files, or commits that are not on `origin`. A checkout that records nothing, as one cloned by bake-test 0.4.0 or earlier, and cannot be moved is kept as it is, with a warning, as those versions kept every checkout. `own` names this workspace's packages, which the task patches in.
 pub(super) fn follow(checkout: &Path, configured: &str, own: &[&str]) -> Result<()> {
-    let recorded = git(checkout, &["config", "--local", "--get", RECORD]).ok();
-    if recorded.as_deref().map(str::trim) == Some(configured) {
+    let recorded = recorded(checkout)?;
+    if recorded.as_deref() == Some(configured) {
         return Ok(());
     }
     let at = position(checkout)?;
-    if !at.is(configured) {
-        move_to(checkout, configured, &at, own)?;
+    if !at.is(configured)
+        && let Err(error) = move_to(checkout, configured, &at, own)
+    {
+        if recorded.is_some() {
+            return Err(error);
+        }
+        eprintln!(
+            "warning: {error}; it records no branch, as a checkout cloned by bake-test 0.4.0 or earlier, so it is kept as it is"
+        );
+        return Ok(());
     }
     record(checkout, configured)
+}
+
+/// The entry's `branch` that `checkout` records it follows, if any, from its own configuration alone.
+fn recorded(checkout: &Path) -> Result<Option<String>> {
+    let arguments = ["config", "--local", "--get", RECORD];
+    let output = run(checkout, &arguments)?;
+    if output.status.code() == Some(1) {
+        return Ok(None);
+    }
+    let value = checked(checkout, &arguments, output)?;
+    Ok(Some(value.strip_suffix('\n').unwrap_or(&value).to_owned()))
 }
 
 /// Record `configured` as the entry's `branch` that `checkout` follows.
@@ -45,6 +64,9 @@ fn move_to(checkout: &Path, configured: &str, at: &Position, own: &[&str]) -> Re
     };
     let failed =
         |error: Error| Error::new(format!("{}, and moving it there failed: {error}", moving()));
+    let keep = format!(
+        "move the directory, or run `git config bake-test.branch {configured}` in it to keep it where it is, before running again"
+    );
     let no_target = || {
         Error::new(format!(
             "{}, which names neither a branch on origin nor a tag; to pin a commit, make a branch or tag for it",
@@ -81,14 +103,19 @@ fn move_to(checkout: &Path, configured: &str, at: &Position, own: &[&str]) -> Re
         }
     }
     if !others.is_empty() {
+        let more = others.len().saturating_sub(10);
+        others.truncate(10);
+        if more > 0 {
+            others.push(format!("and {more} more"));
+        }
         return Err(Error::new(format!(
-            "{}, and it has changes the task did not make: {}; commit or discard them, or move the directory, before running again",
+            "{}, and it has changes the task did not make: {}; commit or discard them, {keep}",
             moving(),
             others.join(", ")
         )));
     }
 
-    // Tags are never pruned, whatever the user's configuration, as a local tag may be all that holds a commit.
+    // Branches only, whatever the configured refspecs, so that pruning never removes a tag, which may be all that holds a commit, and every branch on origin is fetched.
     git(
         checkout,
         &[
@@ -98,6 +125,7 @@ fn move_to(checkout: &Path, configured: &str, at: &Position, own: &[&str]) -> Re
             "--no-prune-tags",
             "--tags",
             "origin",
+            "+refs/heads/*:refs/remotes/origin/*",
         ],
     )
     .map_err(|error| {
@@ -136,7 +164,7 @@ fn move_to(checkout: &Path, configured: &str, at: &Position, own: &[&str]) -> Re
         .map_err(failed)?;
         if commits.trim() != "0" {
             return Err(Error::new(format!(
-                "{}, and {label} has commits that no branch on origin or tag holds ({}); push or move them, or move the directory, before running again",
+                "{}, and {label} has commits that no branch on origin or tag holds ({}); push or move them, {keep}",
                 moving(),
                 commits.trim()
             )));
@@ -252,7 +280,8 @@ fn exists(checkout: &Path, reference: &str) -> bool {
 /// Whether the root `Cargo.toml` differs from `HEAD`'s only by what the task's patch adds: `[patch.crates-io]` entries that give nothing but a `path`, and the `[patch]` tables holding them, where the entry names one of `own`, this workspace's packages, or its path leads into another directory of `external/`, as for a package of another checkout. A manifest that cannot be read counts as changed otherwise.
 fn only_task_patches(checkout: &Path, own: &[&str]) -> bool {
     match (
-        git(checkout, &["show", "HEAD:Cargo.toml"]),
+        // With the conversions a checkout applies, such as line endings.
+        git(checkout, &["cat-file", "--filters", "HEAD:Cargo.toml"]),
         std::fs::read_to_string(checkout.join("Cargo.toml")),
     ) {
         (Ok(committed), Ok(current)) => {
@@ -310,18 +339,34 @@ pub(super) fn differs_only_by_task_patches(
                 patch.remove("crates-io");
             }
         }
+        // Adding to a table that only sub-tables declared gives it a header of its own.
+        if let (Some(table), Some(committed)) = (
+            patch.get_mut("crates-io").and_then(Item::as_table_mut),
+            committed_crates_io.and_then(Item::as_table),
+        ) {
+            table.set_implicit(committed.is_implicit());
+        }
         if patch.is_empty() && committed_patch.is_none() {
             current.remove("patch");
         }
+    }
+    if let (Some(table), Some(committed)) = (
+        current.get_mut("patch").and_then(Item::as_table_mut),
+        committed_patch.and_then(Item::as_table),
+    ) {
+        table.set_implicit(committed.is_implicit());
     }
     current.to_string() == committed.to_string()
 }
 
 /// Run Git in `checkout` and return its output, or an error naming the command and what Git wrote to stderr.
 fn git(checkout: &Path, arguments: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(checkout)
+    run(checkout, arguments).and_then(|output| checked(checkout, arguments, output))
+}
+
+/// Run Git in `checkout`, and in no repository that the environment names.
+fn run(checkout: &Path, arguments: &[&str]) -> Result<Output> {
+    super::git_in(checkout)
         .args(arguments)
         .output()
         .map_err(|error| {
@@ -330,7 +375,11 @@ fn git(checkout: &Path, arguments: &[&str]) -> Result<String> {
                 arguments.join(" "),
                 checkout.display()
             ))
-        })?;
+        })
+}
+
+/// The standard output of Git's `output`, or an error naming the command and what Git wrote to stderr.
+fn checked(checkout: &Path, arguments: &[&str], output: Output) -> Result<String> {
     if !output.status.success() {
         return Err(Error::new(format!(
             "git {} failed in {}: {}",

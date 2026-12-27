@@ -79,6 +79,11 @@ impl Environment {
             "GIT_CONFIG_VALUE_0",
             "GIT_CONFIG_KEY_1",
             "GIT_CONFIG_VALUE_1",
+            "GIT_CONFIG_KEY_2",
+            "GIT_CONFIG_VALUE_2",
+            "GIT_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_CEILING_DIRECTORIES",
         ];
         let original = keys
             .iter()
@@ -241,14 +246,17 @@ exit 11
     executable
 }
 
-/// Install a `git` that runs the real Git at `BAKE_TEST_REAL_GIT`, except that `git -C DIRECTORY SUBCOMMAND` fails when `SUBCOMMAND` is `BAKE_TEST_GIT_FAIL_SUBCOMMAND`.
+/// Install a `git` that runs the real Git at `BAKE_TEST_REAL_GIT`, except that `git -C DIRECTORY SUBCOMMAND …` fails when `SUBCOMMAND`, or `SUBCOMMAND` and its third argument, is `BAKE_TEST_GIT_FAIL_SUBCOMMAND`; it logs each subcommand to `BAKE_TEST_GIT_LOG`, if set.
 #[cfg(unix)]
 pub fn install_failing_git(directory: &Path) -> PathBuf {
     let executable = directory.join("git");
     fs::write(
         &executable,
         r##"#!/bin/sh
-if [ "$1" = "-C" ] && [ "$3" = "$BAKE_TEST_GIT_FAIL_SUBCOMMAND" ]; then
+if [ -n "$BAKE_TEST_GIT_LOG" ]; then
+	printf '%s\n' "$3" >> "$BAKE_TEST_GIT_LOG"
+fi
+if [ "$1" = "-C" ] && { [ "$3" = "$BAKE_TEST_GIT_FAIL_SUBCOMMAND" ] || [ "$3 $5" = "$BAKE_TEST_GIT_FAIL_SUBCOMMAND" ]; }; then
 	echo "fake $3 failure" >&2
 	exit 13
 fi

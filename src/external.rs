@@ -164,7 +164,7 @@ fn checkout(
     }
 
     std::fs::create_dir_all(&external_root)?;
-    let status = Command::new("git")
+    let status = git()
         .arg("clone")
         .arg(format!("--branch={}", repository.branch))
         .arg("--")
@@ -181,10 +181,29 @@ fn checkout(
     branch::record(&destination, &repository.branch).map(|()| destination)
 }
 
+/// Git, without the variables that point it at a repository, such as those a hook sets, which would turn its commands on another repository than the checkout.
+fn git() -> Command {
+    let mut command = Command::new("git");
+    for variable in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        command.env_remove(variable);
+    }
+    command
+}
+
+/// [`git`], run in `directory`.
+fn git_in(directory: &Path) -> Command {
+    let mut command = git();
+    command.arg("-C").arg(directory);
+    command
+}
+
 fn ensure_origin(checkout: &Path, expected_repository: &str) -> Result<()> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(checkout)
+    let output = git_in(checkout)
         .args(["remote", "get-url", "origin"])
         .output()?;
     if !output.status.success() {
