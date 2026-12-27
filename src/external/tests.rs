@@ -1341,6 +1341,23 @@ fn refuses_to_move_a_single_branch_checkout_and_quotes_the_way_to_keep_it() {
         "origin/feature"
     );
 
+    // A branch origin gained since the clone is known only from the fetch, after which its local branch is found to have a commit of its own.
+    real_git(&origin, &["branch", "fresh", "main"]);
+    real_git(&path, &["switch", "--quiet", "-c", "fresh", "origin/main"]);
+    fs::write(path.join("README.md"), "mine\n").unwrap();
+    real_git(&path, &["commit", "--quiet", "-am", "Mine."]);
+    real_git(&path, &["switch", "--quiet", "feature"]);
+    downstream.branch = "fresh".to_owned();
+    let error = checkout(&context, &downstream)
+        .expect_err("a commit of its own on the local branch should stop the move")
+        .to_string();
+    assert!(
+        error.contains(
+            "and branch \"fresh\" has commits that no branch on origin or tag holds (1);"
+        ),
+        "{error}"
+    );
+
     fs::write(path.join("notes.txt"), "notes\n").unwrap();
     downstream.branch = "it's".to_owned();
     let error = checkout(&context, &downstream)
@@ -1351,5 +1368,83 @@ fn refuses_to_move_a_single_branch_checkout_and_quotes_the_way_to_keep_it() {
             "or run `git config bake-test.branch 'it'\\''s'` in it to keep it where it is"
         ),
         "{error}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn keeps_an_unrecorded_checkout_with_work_of_its_own_without_fetching() {
+    let temporary_directory = TemporaryDirectory::new();
+    let environment = git_environment();
+    let root = temporary_directory.path();
+    let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|directory| directory.join("git"))
+        .find(|git| git.is_file())
+        .expect("find the real Git");
+    let origin = origin_repository(root);
+    let context = Registry::new().context(root);
+    let downstream = repository("downstream", origin.to_str().unwrap());
+    let path = checkout(&context, &downstream).expect("clone main");
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    crate::test_support::install_failing_git(&bin);
+    environment.prepend_path(&bin);
+    environment.set("BAKE_TEST_REAL_GIT", &real);
+    let git_log = root.join("git.log");
+    environment.set("BAKE_TEST_GIT_LOG", &git_log);
+    // As a checkout cloned by bake-test 0.4.0 and switched by hand.
+    real_git(&path, &["config", "--unset", "bake-test.branch"]);
+    real_git(&path, &["switch", "--quiet", "feature"]);
+    let kept = |work: &str| {
+        fs::write(&git_log, "").unwrap();
+        checkout(&context, &downstream).expect(work);
+        assert_eq!(
+            real_git(&path, &["symbolic-ref", "--short", "HEAD"]),
+            "feature",
+            "{work}"
+        );
+        assert_eq!(recorded(&path), None, "{work}");
+        let calls = fs::read_to_string(&git_log).unwrap();
+        assert!(
+            !calls.lines().any(|call| call == "fetch"),
+            "{work}: {calls}"
+        );
+    };
+
+    fs::write(path.join("feature.txt"), "mine\n").unwrap();
+    real_git(&path, &["commit", "--quiet", "-am", "Mine."]);
+    kept("keep a checkout with a commit of its own on HEAD");
+    assert_eq!(
+        fs::read_to_string(path.join("feature.txt")).unwrap(),
+        "mine\n"
+    );
+
+    real_git(&path, &["reset", "--quiet", "--hard", "origin/feature"]);
+    real_git(&path, &["switch", "--quiet", "main"]);
+    fs::write(path.join("README.md"), "mine\n").unwrap();
+    real_git(&path, &["commit", "--quiet", "-am", "Mine."]);
+    real_git(&path, &["switch", "--quiet", "feature"]);
+    kept("keep a checkout whose local branch of the entry's has a commit of its own");
+
+    real_git(
+        &path,
+        &["branch", "--quiet", "--force", "main", "origin/main"],
+    );
+    fs::write(path.join("notes.txt"), "notes\n").unwrap();
+    kept("keep a checkout with an untracked file");
+    fs::remove_file(path.join("notes.txt")).unwrap();
+
+    // With nothing of its own in the way, it is fetched and moved.
+    fs::write(&git_log, "").unwrap();
+    checkout(&context, &downstream).expect("move to main");
+    assert_eq!(
+        real_git(&path, &["symbolic-ref", "--short", "HEAD"]),
+        "main"
+    );
+    assert!(
+        fs::read_to_string(&git_log)
+            .unwrap()
+            .lines()
+            .any(|call| call == "fetch")
     );
 }

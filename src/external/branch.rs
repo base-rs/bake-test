@@ -118,41 +118,10 @@ fn move_to(checkout: &Path, configured: &str, at: &Position, own: &[&str]) -> Re
         )));
     }
 
-    // Branches only, whatever the configured refspecs, so that pruning never removes a tag, which may be all that holds a commit, and every branch on origin is fetched.
-    git(
-        checkout,
-        &[
-            "fetch",
-            "--quiet",
-            "--prune",
-            "--no-prune-tags",
-            "--tags",
-            "origin",
-            "+refs/heads/*:refs/remotes/origin/*",
-        ],
-    )
-    .map_err(|error| {
-        Error::new(format!(
-            "{}, and fetching it failed, so it cannot be moved there: {error}",
-            moving()
-        ))
-    })?;
     let branch = format!("refs/remotes/origin/{configured}");
-    let tag = format!("refs/tags/{configured}");
-    let target = if exists(checkout, &branch) {
-        Target::Branch(branch)
-    } else if exists(checkout, &tag) {
-        Target::Tag(tag)
-    } else {
-        return Err(no_target());
-    };
-
     let local = format!("refs/heads/{configured}");
-    let mut unpublished = vec![("HEAD", "HEAD".to_owned())];
-    if matches!(target, Target::Branch(_)) && exists(checkout, &local) {
-        unpublished.push((&local, format!("branch {configured:?}")));
-    }
-    for (revision, label) in unpublished {
+    let local_label = format!("branch {configured:?}");
+    let published = |revision: &str, label: &str| -> Result<()> {
         let commits = git(
             checkout,
             &[
@@ -172,22 +141,70 @@ fn move_to(checkout: &Path, configured: &str, at: &Position, own: &[&str]) -> Re
                 commits.trim()
             )));
         }
-    }
-
-    // `--track` needs origin's configured refspecs to map the branch, which a single-branch clone's do not; this is checked before anything changes.
-    if matches!(target, Target::Branch(_)) {
+        Ok(())
+    };
+    // `--track` needs origin's configured refspecs to map the branch, which a single-branch clone's do not.
+    let trackable = || -> Result<()> {
         let mapped = format!("refs/heads/{configured}:refs/remotes/origin/{configured}");
         let refspecs =
             optional(checkout, &["config", "--get-all", "remote.origin.fetch"]).map_err(failed)?;
-        if !refspecs.unwrap_or_default().lines().any(|refspec| {
+        if refspecs.unwrap_or_default().lines().any(|refspec| {
             let refspec = refspec.strip_prefix('+').unwrap_or(refspec);
             refspec == "refs/heads/*:refs/remotes/origin/*" || refspec == mapped
         }) {
-            return Err(Error::new(format!(
-                "{}, and its `remote.origin.fetch` does not map origin's branches to `refs/remotes/origin/`, as a single-branch clone's does not; run `git remote set-branches origin '*'` in it, {keep}",
-                moving()
-            )));
+            return Ok(());
         }
+        Err(Error::new(format!(
+            "{}, and its `remote.origin.fetch` does not map origin's branches to `refs/remotes/origin/`, as a single-branch clone's does not; run `git remote set-branches origin '*'` in it, {keep}",
+            moving()
+        )))
+    };
+    // A branch whose local branch, if any, is reset, and which is tracked.
+    let branch_checks = || -> Result<()> {
+        if exists(checkout, &local) {
+            published(&local, &local_label)?;
+        }
+        trackable()
+    };
+
+    // Everything the checkout's own refs can decide is checked before fetching, so that a checkout kept for any of it, as one that records nothing is, is not fetched. Whether `configured` is a branch on origin, which makes the local branch and the refspecs matter, is known before fetching only when the checkout already has origin's branch; otherwise the fetch decides, below.
+    published("HEAD", "HEAD")?;
+    if exists(checkout, &branch) {
+        branch_checks()?;
+    }
+
+    // Branches only, whatever the configured refspecs, so that pruning never removes a tag, which may be all that holds a commit, and every branch on origin is fetched.
+    git(
+        checkout,
+        &[
+            "fetch",
+            "--quiet",
+            "--prune",
+            "--no-prune-tags",
+            "--tags",
+            "origin",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+    )
+    .map_err(|error| {
+        Error::new(format!(
+            "{}, and fetching it failed, so it cannot be moved there: {error}",
+            moving()
+        ))
+    })?;
+    let tag = format!("refs/tags/{configured}");
+    let target = if exists(checkout, &branch) {
+        Target::Branch(branch.clone())
+    } else if exists(checkout, &tag) {
+        Target::Tag(tag)
+    } else {
+        return Err(no_target());
+    };
+
+    // Again, as pruning may have removed a branch that held a commit, and origin's refs now say what `configured` is.
+    published("HEAD", "HEAD")?;
+    if matches!(target, Target::Branch(_)) {
+        branch_checks()?;
     }
 
     let mut commands = Vec::new();
