@@ -296,6 +296,20 @@ fn real_git(directory: &std::path::Path, arguments: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
+/// The entry's `branch` that a checkout records it follows, if any.
+fn recorded(path: &std::path::Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(["config", "--get", "bake-test.branch"])
+        .output()
+        .expect("run Git");
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
 /// A downstream repository with a `main` branch of two commits, the second tagged `v1`, a `locked` branch that commits a `Cargo.lock`, and a `feature` branch.
 fn origin_repository(root: &std::path::Path) -> PathBuf {
     let origin = root.join("origin");
@@ -353,6 +367,7 @@ fn follows_a_changed_branch_or_tag_when_reusing_a_checkout() {
 
     downstream.branch = "locked".to_owned();
     let path = checkout(&context, &downstream).expect("clone the locked branch");
+    assert_eq!(recorded(&path).as_deref(), Some("locked"));
     // The task's own changes: its patch, an updated lockfile, and build output Git ignores.
     crate::manifest::patch_checkout(&path, std::slice::from_ref(&local)).unwrap();
     fs::write(path.join("Cargo.lock"), "version = 4\n# updated\n").unwrap();
@@ -361,6 +376,7 @@ fn follows_a_changed_branch_or_tag_when_reusing_a_checkout() {
 
     downstream.branch = "main".to_owned();
     checkout(&context, &downstream).expect("move to main");
+    assert_eq!(recorded(&path).as_deref(), Some("main"));
     assert_eq!(
         real_git(&path, &["symbolic-ref", "--short", "HEAD"]),
         "main"
@@ -378,6 +394,7 @@ fn follows_a_changed_branch_or_tag_when_reusing_a_checkout() {
     fs::write(path.join("Cargo.lock"), "version = 4\n").unwrap();
     downstream.branch = "feature".to_owned();
     checkout(&context, &downstream).expect("move to feature");
+    assert_eq!(recorded(&path).as_deref(), Some("feature"));
     assert_eq!(
         real_git(&path, &["symbolic-ref", "--short", "HEAD"]),
         "feature"
@@ -388,13 +405,14 @@ fn follows_a_changed_branch_or_tag_when_reusing_a_checkout() {
 
     downstream.branch = "v1".to_owned();
     checkout(&context, &downstream).expect("move to the tag");
+    assert_eq!(recorded(&path).as_deref(), Some("v1"));
     assert_eq!(real_git(&path, &["tag", "--points-at", "HEAD"]), "v1");
     assert_eq!(
         fs::read_to_string(path.join("README.md")).unwrap(),
         "second\n"
     );
 
-    // On the configured tag, the checkout is kept as it is, without fetching: offline, and with an edit.
+    // With the entry unchanged, the checkout is kept as it is, without fetching: offline, and with an edit.
     let moved = root.join("origin-moved");
     fs::rename(&origin, &moved).unwrap();
     fs::write(path.join("README.md"), "edited\n").unwrap();
@@ -610,10 +628,104 @@ fn reports_git_failures_while_moving_a_checkout() {
             .to_string()
             .contains("changes the task did not make: M \"Cargo.toml\";")
     );
+    environment.set("BAKE_TEST_GIT_FAIL_SUBCOMMAND", "config");
+    let other = repository("other", origin.to_str().unwrap());
+    assert_eq!(
+        checkout(&context, &other)
+            .expect_err("a clone whose branch cannot be recorded should fail")
+            .to_string(),
+        format!(
+            "git config bake-test.branch main failed in {}: fake config failure",
+            root.join("external/other").display()
+        )
+    );
     environment.remove("BAKE_TEST_GIT_FAIL_SUBCOMMAND");
     checkout(&context, &downstream).expect("move once Git works");
     assert_eq!(
         real_git(&path, &["symbolic-ref", "--short", "HEAD"]),
         "feature"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn follows_a_change_to_the_entry_but_not_a_checkout_switched_by_hand() {
+    let temporary_directory = TemporaryDirectory::new();
+    let _environment = Environment::new();
+    let root = temporary_directory.path();
+    let origin = origin_repository(root);
+    let context = Registry::new().context(root);
+    let mut downstream = repository("downstream", origin.to_str().unwrap());
+    let path = checkout(&context, &downstream).expect("clone main");
+    assert_eq!(recorded(&path).as_deref(), Some("main"));
+
+    // Switched by hand, with an edit, while the entry stays on main: kept where its user put it.
+    real_git(&path, &["switch", "--quiet", "feature"]);
+    fs::write(path.join("feature.txt"), "edited\n").unwrap();
+    checkout(&context, &downstream).expect("keep the switched checkout");
+    assert_eq!(
+        real_git(&path, &["symbolic-ref", "--short", "HEAD"]),
+        "feature"
+    );
+    assert_eq!(
+        fs::read_to_string(path.join("feature.txt")).unwrap(),
+        "edited\n"
+    );
+    assert_eq!(recorded(&path).as_deref(), Some("main"));
+
+    // The entry changes to where the checkout already is: nothing moves, and the change is recorded.
+    downstream.branch = "feature".to_owned();
+    checkout(&context, &downstream).expect("record the entry's new branch");
+    assert_eq!(
+        fs::read_to_string(path.join("feature.txt")).unwrap(),
+        "edited\n"
+    );
+    assert_eq!(recorded(&path).as_deref(), Some("feature"));
+    real_git(&path, &["checkout", "--quiet", "--", "feature.txt"]);
+
+    // The entry changes again: the checkout follows it, to a tag and then to a branch.
+    downstream.branch = "v1".to_owned();
+    checkout(&context, &downstream).expect("follow the entry to the tag");
+    assert_eq!(real_git(&path, &["tag", "--points-at", "HEAD"]), "v1");
+    assert_eq!(recorded(&path).as_deref(), Some("v1"));
+    downstream.branch = "locked".to_owned();
+    checkout(&context, &downstream).expect("follow the entry to locked");
+    assert_eq!(
+        real_git(&path, &["symbolic-ref", "--short", "HEAD"]),
+        "locked"
+    );
+    assert_eq!(recorded(&path).as_deref(), Some("locked"));
+}
+
+#[cfg(unix)]
+#[test]
+fn compares_where_a_checkout_is_when_nothing_is_recorded() {
+    let temporary_directory = TemporaryDirectory::new();
+    let _environment = Environment::new();
+    let root = temporary_directory.path();
+    let origin = origin_repository(root);
+    let context = Registry::new().context(root);
+    let downstream = repository("downstream", origin.to_str().unwrap());
+    let path = checkout(&context, &downstream).expect("clone main");
+
+    // As a checkout cloned by bake-test 0.4.0 or earlier, on the configured branch: kept, and recorded.
+    real_git(&path, &["config", "--unset", "bake-test.branch"]);
+    fs::write(path.join("README.md"), "edited\n").unwrap();
+    checkout(&context, &downstream).expect("keep a checkout on its branch");
+    assert_eq!(
+        fs::read_to_string(path.join("README.md")).unwrap(),
+        "edited\n"
+    );
+    assert_eq!(recorded(&path).as_deref(), Some("main"));
+    real_git(&path, &["checkout", "--quiet", "--", "README.md"]);
+
+    // On another branch, with nothing recorded to say the entry is unchanged: moved to the entry's.
+    real_git(&path, &["config", "--unset", "bake-test.branch"]);
+    real_git(&path, &["switch", "--quiet", "feature"]);
+    checkout(&context, &downstream).expect("move to the entry's branch");
+    assert_eq!(
+        real_git(&path, &["symbolic-ref", "--short", "HEAD"]),
+        "main"
+    );
+    assert_eq!(recorded(&path).as_deref(), Some("main"));
 }

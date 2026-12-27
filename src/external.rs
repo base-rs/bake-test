@@ -165,7 +165,7 @@ fn checkout(context: &bake::Context, repository: &ExternalRepository) -> Result<
         )));
     }
 
-    Ok(destination)
+    branch::record(&destination, &repository.branch).map(|()| destination)
 }
 
 fn ensure_origin(checkout: &Path, expected_repository: &str) -> Result<()> {

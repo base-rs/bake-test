@@ -1,21 +1,37 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! Moving a reused checkout to the branch or tag its entry configures, when it is on another.
+//! Moving a reused checkout to the branch or tag its entry configures, when the entry has changed.
 
 use bake::{Error, Result};
 use std::path::Path;
 use std::process::Command;
 use toml_edit::{DocumentMut, Item};
 
-/// Move the reused `checkout` to `configured`, a branch or tag, when it is on another, and otherwise leave it as it is.
+/// The key in a checkout's Git configuration that records the entry's `branch` the checkout last followed.
+const RECORD: &str = "bake-test.branch";
+
+/// Follow a change to the entry's `branch` in the reused `checkout`: when `configured` is the branch or tag recorded at the last clone or move, leave the checkout as it is, wherever its user has switched it; otherwise, or when nothing is recorded, move it to `configured` unless it is already there, and record `configured`.
 ///
-/// Whether it is on `configured` is read locally, so a checkout already there is neither fetched nor changed. Moving it discards only the changes the tasks make themselves, the patch in the root `Cargo.toml` and the root `Cargo.lock`, which the task then makes again; it refuses, naming what is in the way, when the checkout has any other change, untracked files, or commits that are not on `origin`.
+/// Both are read locally, so a checkout whose entry has not changed is neither fetched nor changed. Moving it discards only the changes the tasks make themselves, the patch in the root `Cargo.toml` and the root `Cargo.lock`, which the task then makes again; it refuses, naming what is in the way, when the checkout has any other change, untracked files, or commits that are not on `origin`.
 pub(super) fn follow(checkout: &Path, configured: &str) -> Result<()> {
-    let at = position(checkout)?;
-    if at.is(configured) {
+    let recorded = git(checkout, &["config", "--get", RECORD]).ok();
+    if recorded.as_deref().map(str::trim) == Some(configured) {
         return Ok(());
     }
+    let at = position(checkout)?;
+    if !at.is(configured) {
+        move_to(checkout, configured, &at)?;
+    }
+    record(checkout, configured)
+}
+
+/// Record `configured` as the entry's `branch` that `checkout` follows.
+pub(super) fn record(checkout: &Path, configured: &str) -> Result<()> {
+    git(checkout, &["config", RECORD, configured]).map(drop)
+}
+
+fn move_to(checkout: &Path, configured: &str, at: &Position) -> Result<()> {
     let moving = || {
         format!(
             "{} is {}, but Cargo.toml lists {configured:?}",

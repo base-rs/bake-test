@@ -202,6 +202,14 @@ if [ "$1" = "clone" ]; then
 	printf '[workspace]\nmembers = []\n' > "$destination/Cargo.toml"
 	exit 0
 fi
+if [ "$1" = "-C" ] && [ "$3" = "config" ]; then
+	if [ "$4" = "--get" ]; then
+		cat "$2/.git/fake-recorded" 2>/dev/null || exit 1
+	else
+		printf '%s\n' "$5" > "$2/.git/fake-recorded" || exit 14
+	fi
+	exit 0
+fi
 if [ "$1" = "-C" ] && [ "$3" = "symbolic-ref" ]; then
 	if [ -f "$2/.git/fake-branch" ]; then
 		cat "$2/.git/fake-branch"
