@@ -63,6 +63,10 @@ Prepare a release with `cargo bake cargo:release:patch` (or `minor`, `major`, or
 
 See [releases.md](releases.md) for the full release history.
 
+### v0.4.2
+
+- Exclude the regions of a function whose body is only an empty match on self from coverage. ([#60](https://github.com/base-rs/bake-test/pull/60))
+
 ### v0.4.1
 
 - Follow a changed external branch or tag in a reused checkout. ([#58](https://github.com/base-rs/bake-test/pull/58))
@@ -87,10 +91,6 @@ See [releases.md](releases.md) for the full release history.
 - Update the task tooling to bake 0.25, bake-cargo 0.13.1, and base-project 0.1.16. ([#49](https://github.com/base-rs/bake-test/pull/49))
 - Run tasks with bake::main(), which reports errors through base-console. ([#48](https://github.com/base-rs/bake-test/pull/48))
 - Accept any `bake` from 0.20, without an upper bound. ([#47](https://github.com/base-rs/bake-test/pull/47))
-
-### v0.3.12
-
-- Install the Bake launcher from the separate `cargo-bake` package in the canonical workflows, and start new caches for the jobs that install it, since caches holding `cargo-bake` installed from `bake` block installing it from `cargo-bake`.
 
 <!-- bake-readme:releases:end -->
 

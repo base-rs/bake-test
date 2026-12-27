@@ -1,5 +1,9 @@
 # Releases
 
+## v0.4.2
+
+- Exclude the regions of a function whose body is only an empty match on self from coverage. ([#60](https://github.com/base-rs/bake-test/pull/60))
+
 ## v0.4.1
 
 - Follow a changed external branch or tag in a reused checkout. ([#58](https://github.com/base-rs/bake-test/pull/58))
