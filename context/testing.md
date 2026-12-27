@@ -198,7 +198,7 @@ An item a consumer's tests do not reach may still be used: by a consumer that is
 
 Use this `test.yml` for Socketry Rust repositories. It runs formatting, Clippy, documentation tests, and workspace coverage, checks the publishable packages with the declared minimum Rust version, and checks license headers. The coverage task invokes the optional `test:before` hook and requires 100% coverage of measured source regions. Passing `--all-targets true` includes examples and benchmarks in the coverage run. Do not add a separate `cargo bake test` step to this job; the coverage task runs the tests itself.
 
-Filter both `push` and `pull_request` to `main`. Pull request updates then run through `pull_request`, without a duplicate run from the feature-branch push; merging to `main` still runs the workflow after the merge. Keep `workflow_dispatch` for manual runs.
+Filter both `push` and `pull_request` to `main`. Pull request updates then run through `pull_request`, without a duplicate run from the feature-branch push; merging to `main` still runs the workflow after the merge. Run on `merge_group` too, so that the required `test-result` check reports for each merge queue entry rather than leaving the entry waiting until it times out; the trigger does nothing until the main-branch ruleset has a merge queue. Keep `workflow_dispatch` for manual runs.
 
 Every step of these workflows has a timeout, so that a step that stalls, such as an install or a download, fails in minutes rather than at its job's timeout, and a re-run handles a transient failure: 5 minutes, or 10 for the coverage run, which takes longer as a project grows. Give each step that a project adds a timeout too: 5 minutes, or 10 where its slowest recent duration leaves too little margin under 5.
 
@@ -210,6 +210,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
 
 permissions:
@@ -310,7 +312,7 @@ The standard `test` task remains useful for quick local runs without a coverage 
 
 External compatibility testing is optional. Add `.github/workflows/external.yml` only when the Cargo metadata list contains one or more selected downstream repositories:
 
-Use the same event filters as `test.yml`: pull requests targeting `main` and pushes to `main`. This prevents duplicate downstream test runs for a pull request branch while still checking the merged default branch.
+Use the same `push` and `pull_request` filters as `test.yml`: pull requests targeting `main` and pushes to `main`. It has no `merge_group` trigger, since it is not a required check. This prevents duplicate downstream test runs for a pull request branch while still checking the merged default branch.
 
 The `list` job writes the checkout names from `test:external:list` to its `names` output, and the `test` job tests each repository in a job of its own, so that each one has its own step timeout and its own result, and the run takes as long as the slowest repository rather than all of them together. `fail-fast: false` lets the other repositories finish when one fails. Without repositories, the `test` job is skipped rather than given an empty matrix, which GitHub Actions rejects.
 
