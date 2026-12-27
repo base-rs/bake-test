@@ -70,6 +70,21 @@ impl Environment {
             "BAKE_TEST_GIT_FAIL",
             "BAKE_TEST_GIT_ORIGIN",
             "BAKE_TEST_GIT_NO_ORIGIN",
+            "BAKE_TEST_REAL_GIT",
+            "BAKE_TEST_GIT_FAIL_SUBCOMMAND",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "GIT_CONFIG_KEY_1",
+            "GIT_CONFIG_VALUE_1",
+            "GIT_CONFIG_KEY_2",
+            "GIT_CONFIG_VALUE_2",
+            "GIT_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_CEILING_DIRECTORIES",
+            "GIT_CONFIG_PARAMETERS",
         ];
         let original = keys
             .iter()
@@ -196,7 +211,24 @@ if [ "$1" = "clone" ]; then
 	fi
 	destination="$5"
 	mkdir -p "$destination/.git" || exit 9
+	printf '%s\n' "${2#--branch=}" > "$destination/.git/fake-branch"
 	printf '[workspace]\nmembers = []\n' > "$destination/Cargo.toml"
+	exit 0
+fi
+if [ "$1" = "-C" ] && [ "$3" = "config" ]; then
+	if [ "$5" = "--get" ]; then
+		cat "$2/.git/fake-recorded" 2>/dev/null || exit 1
+	else
+		printf '%s\n' "$7" > "$2/.git/fake-recorded" || exit 14
+	fi
+	exit 0
+fi
+if [ "$1" = "-C" ] && [ "$3" = "symbolic-ref" ]; then
+	if [ -f "$2/.git/fake-branch" ]; then
+		cat "$2/.git/fake-branch"
+	else
+		printf 'main\n'
+	fi
 	exit 0
 fi
 if [ "$1" = "-C" ]; then
@@ -211,6 +243,28 @@ exit 11
 "##,
     )
     .expect("write fake Git executable");
+    make_executable(&executable);
+    executable
+}
+
+/// Install a `git` that runs the real Git at `BAKE_TEST_REAL_GIT`, except that `git -C DIRECTORY SUBCOMMAND …` fails when `SUBCOMMAND`, or `SUBCOMMAND` and its third argument, is `BAKE_TEST_GIT_FAIL_SUBCOMMAND`; it logs each subcommand to `BAKE_TEST_GIT_LOG`, if set.
+#[cfg(unix)]
+pub fn install_failing_git(directory: &Path) -> PathBuf {
+    let executable = directory.join("git");
+    fs::write(
+        &executable,
+        r##"#!/bin/sh
+if [ -n "$BAKE_TEST_GIT_LOG" ]; then
+	printf '%s\n' "$3" >> "$BAKE_TEST_GIT_LOG"
+fi
+if [ "$1" = "-C" ] && { [ "$3" = "$BAKE_TEST_GIT_FAIL_SUBCOMMAND" ] || [ "$3 $5" = "$BAKE_TEST_GIT_FAIL_SUBCOMMAND" ]; }; then
+	echo "fake $3 failure" >&2
+	exit 13
+fi
+exec "$BAKE_TEST_REAL_GIT" "$@"
+"##,
+    )
+    .expect("write failing Git executable");
     make_executable(&executable);
     executable
 }

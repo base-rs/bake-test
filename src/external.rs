@@ -9,6 +9,9 @@ use std::process::Command;
 use crate::metadata::{self, ExternalRepository, Package, Workspace};
 use crate::{cargo, manifest};
 
+#[path = "external/branch.rs"]
+mod branch;
+
 /// The repositories to test: the one with the checkout name `name`, or every repository when there is no name.
 pub(crate) fn select<'a>(
     repositories: &'a [ExternalRepository],
@@ -65,10 +68,18 @@ pub(crate) fn prepare<'a>(
         .chain(reached.iter().flatten().copied())
         .collect();
 
+    let own: Vec<&str> = workspace
+        .packages
+        .iter()
+        .map(|package| package.name.as_str())
+        .collect();
     let mut paths = std::collections::HashMap::new();
     for repository in &workspace.external_repositories {
         if needed.contains(&repository.name.as_str()) {
-            paths.insert(repository.name.as_str(), checkout(context, repository)?);
+            paths.insert(
+                repository.name.as_str(),
+                checkout(context, repository, &own)?,
+            );
         }
     }
 
@@ -132,7 +143,12 @@ fn read_metadata(checkout: &Path) -> Result<Value> {
     })
 }
 
-fn checkout(context: &bake::Context, repository: &ExternalRepository) -> Result<PathBuf> {
+/// Clone `repository` into `external/<name>/`, or reuse its checkout there, following a change to its `branch`; `own` names this workspace's packages.
+fn checkout(
+    context: &bake::Context,
+    repository: &ExternalRepository,
+    own: &[&str],
+) -> Result<PathBuf> {
     let external_root = context.root().join("external");
     let destination = external_root.join(&repository.name);
     if destination.exists() {
@@ -143,11 +159,12 @@ fn checkout(context: &bake::Context, repository: &ExternalRepository) -> Result<
             )));
         }
         ensure_origin(&destination, &repository.repository)?;
+        branch::follow(&destination, &repository.branch, own)?;
         return Ok(destination);
     }
 
     std::fs::create_dir_all(&external_root)?;
-    let status = Command::new("git")
+    let status = git()
         .arg("clone")
         .arg(format!("--branch={}", repository.branch))
         .arg("--")
@@ -161,13 +178,40 @@ fn checkout(context: &bake::Context, repository: &ExternalRepository) -> Result<
         )));
     }
 
-    Ok(destination)
+    branch::record(&destination, &repository.branch).map(|()| destination)
+}
+
+/// Git, without the variables that point it at a repository or its objects, such as those a hook sets, which would turn its commands on another repository than the checkout: those `git rev-parse --local-env-vars` lists, but for the ones that set configuration.
+fn git() -> Command {
+    let mut command = Command::new("git");
+    for variable in [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_GRAFT_FILE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        command.env_remove(variable);
+    }
+    command
+}
+
+/// [`git`], run in `directory`.
+fn git_in(directory: &Path) -> Command {
+    let mut command = git();
+    command.arg("-C").arg(directory);
+    command
 }
 
 fn ensure_origin(checkout: &Path, expected_repository: &str) -> Result<()> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(checkout)
+    let output = git_in(checkout)
         .args(["remote", "get-url", "origin"])
         .output()?;
     if !output.status.success() {

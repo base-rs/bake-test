@@ -721,7 +721,14 @@ fn selects_one_external_repository_by_checkout_name() {
     assert_eq!(result, "External tests passed for 1 downstream repository");
     assert!(temporary_directory.path().join("before-called").exists());
     let git_calls = fs::read_to_string(&git_log).expect("read Git calls");
-    assert_eq!(git_calls.lines().count(), 1, "{git_calls}");
+    assert_eq!(
+        git_calls
+            .lines()
+            .filter(|call| call.starts_with("clone "))
+            .count(),
+        1,
+        "{git_calls}"
+    );
     assert!(
         git_calls.contains("socketry/beta-repository"),
         "{git_calls}"
@@ -1254,7 +1261,14 @@ fn external_tests_of_one_repository_check_out_the_repositories_it_patches_in() {
         "External tests passed for 1 downstream repository"
     );
     let git_calls = fs::read_to_string(git_log).expect("read Git calls");
-    assert_eq!(git_calls.lines().count(), 2, "{git_calls}");
+    assert_eq!(
+        git_calls
+            .lines()
+            .filter(|call| call.starts_with("clone "))
+            .count(),
+        2,
+        "{git_calls}"
+    );
     assert!(
         git_calls.contains("socketry/alpha") && git_calls.contains("socketry/beta"),
         "{git_calls}"
@@ -1334,6 +1348,7 @@ fn external_tests_patch_in_every_repository_reached_through_patch() {
         fs::read_to_string(git_log)
             .expect("read Git calls")
             .lines()
+            .filter(|call| call.starts_with("clone "))
             .count(),
         3
     );
