@@ -128,6 +128,7 @@ pub(crate) struct Summary {
     measured_regions: usize,
     uncovered_regions: Vec<SourceRegion>,
     excluded_unreachable_regions: usize,
+    excluded_uninhabited_functions: usize,
     excluded_files: Vec<ExcludedFile>,
 }
 
@@ -172,6 +173,11 @@ impl Summary {
 
     fn exclusion_counts(&self) -> String {
         let mut counts = format!("{} unreachable regions", self.excluded_unreachable_regions);
+        match self.excluded_uninhabited_functions {
+            0 => {}
+            1 => counts.push_str(", 1 uninhabited function"),
+            count => counts.push_str(&format!(", {count} uninhabited functions")),
+        }
         match self.excluded_files.len() {
             0 => {}
             1 => counts.push_str(", 1 file"),
@@ -199,6 +205,7 @@ pub(crate) struct SourceFile {
     text: String,
     line_starts: Vec<usize>,
     unreachable_macros: Vec<Range<usize>>,
+    uninhabited_functions: Vec<UninhabitedFunction>,
 }
 
 impl SourceFile {
@@ -222,11 +229,13 @@ impl SourceFile {
         }
 
         let unreachable_macros = find_unreachable_macros(&text);
+        let uninhabited_functions = find_uninhabited_functions(&text);
 
         Self {
             text,
             line_starts,
             unreachable_macros,
+            uninhabited_functions,
         }
     }
 
@@ -275,8 +284,24 @@ impl SourceFile {
     pub(crate) fn is_unreachable(&self, span: &Range<usize>) -> bool {
         self.unreachable_macros
             .iter()
-            .any(|macro_span| span.start >= macro_span.start && span.end <= macro_span.end)
+            .any(|macro_span| contains(macro_span, span))
     }
+
+    /// The index of the uninhabited function, as found by [`find_uninhabited_functions`], that [holds](UninhabitedFunction::holds) `span`, if any.
+    pub(crate) fn uninhabited_function(&self, span: &Range<usize>) -> Option<usize> {
+        self.uninhabited_functions
+            .iter()
+            .position(|function| function.holds(span))
+    }
+
+    /// Whether `span` is left out of coverage, inside an `unreachable!()` call or an uninhabited function.
+    pub(crate) fn is_excluded(&self, span: &Range<usize>) -> bool {
+        self.is_unreachable(span) || self.uninhabited_function(span).is_some()
+    }
+}
+
+fn contains(outer: &Range<usize>, inner: &Range<usize>) -> bool {
+    inner.start >= outer.start && inner.end <= outer.end
 }
 
 fn summarize(report: &str, source_root: &Path, exclusions: &[Exclusion]) -> Result<Summary> {
@@ -386,8 +411,10 @@ fn summarize(report: &str, source_root: &Path, exclusions: &[Exclusion]) -> Resu
         measured_regions: 0,
         uncovered_regions: Vec::new(),
         excluded_unreachable_regions: 0,
+        excluded_uninhabited_functions: 0,
         excluded_files: exclusions.iter().map(ExcludedFile::new).collect(),
     };
+    let mut uninhabited_functions = HashSet::new();
 
     for (region, covered) in regions {
         if let Some(index) = exclusions
@@ -404,6 +431,8 @@ fn summarize(report: &str, source_root: &Path, exclusions: &[Exclusion]) -> Resu
         let span = source.span(&region)?;
         if source.is_unreachable(&span) {
             summary.excluded_unreachable_regions += 1;
+        } else if let Some(function) = source.uninhabited_function(&span) {
+            uninhabited_functions.insert((region.path, function));
         } else {
             summary.measured_regions += 1;
             if covered {
@@ -414,6 +443,7 @@ fn summarize(report: &str, source_root: &Path, exclusions: &[Exclusion]) -> Resu
         }
     }
 
+    summary.excluded_uninhabited_functions = uninhabited_functions.len();
     summary.uncovered_regions.sort_by(compare_regions);
 
     Ok(summary)
@@ -481,6 +511,179 @@ fn find_unreachable_macros(source: &str) -> Vec<Range<usize>> {
     }
 
     ranges
+}
+
+/// Finds, in Rust source already validated by the compiler, the functions whose body is only `match self {}`, alone or in an `async` or `async move` block, with only whitespace and comments around its tokens. On stable Rust, such a body compiles only when `self` is taken by value and `Self` is uninhabited, since an empty match on a reference or a smart pointer such as `Box<Self>` is rejected, so the compiler has proved that the function cannot be called. Each starts at its visibility, first qualifier, or `fn`, where LLVM starts its entry region, attributes left out, and ends after its body; see [`UninhabitedFunction::holds`] for the regions it excludes.
+fn find_uninhabited_functions(source: &str) -> Vec<UninhabitedFunction> {
+    let mut functions = Vec::new();
+    let mut index = 0;
+
+    while index < source.len() {
+        if let Some(next) = skip_non_code(source, index) {
+            index = next;
+            continue;
+        }
+
+        if let Some(function) = uninhabited_function(source, index) {
+            index = function.end;
+            functions.push(function);
+            continue;
+        }
+
+        index += source[index..].chars().next().map_or(1, char::len_utf8);
+    }
+
+    functions
+}
+
+/// A function that cannot run, by its offsets in its source file.
+#[derive(Debug)]
+struct UninhabitedFunction {
+    /// Where its visibility, first qualifier, or `fn` starts.
+    start: usize,
+    /// Its body's opening brace.
+    body: usize,
+    /// After its body's closing brace.
+    end: usize,
+}
+
+impl UninhabitedFunction {
+    /// Whether `span` is the function's own: its entry region, which starts where the function does, or a region in its body. A region strictly inside the signature, such as an array length, is not, as a macro given the function may have used those tokens in code of its own.
+    fn holds(&self, span: &Range<usize>) -> bool {
+        span.end <= self.end && (span.start == self.start || span.start >= self.body)
+    }
+}
+
+/// The function whose visibility, first qualifier, or `fn` starts at `index`, if its body is only an empty `match` on `self`.
+fn uninhabited_function(source: &str, index: usize) -> Option<UninhabitedFunction> {
+    // Not part of an identifier, nor a raw identifier such as `r#fn`.
+    if !is_identifier_boundary_before(source, index) || source[..index].ends_with("r#") {
+        return None;
+    }
+
+    let mut cursor = index;
+    if let Some(next) = keyword(source, cursor, "pub") {
+        cursor = skip_trivia(source, next);
+        if source.as_bytes().get(cursor) == Some(&b'(') {
+            cursor = skip_trivia(source, matching_group_end(source, cursor, b'('));
+        }
+    }
+    loop {
+        if let Some(next) = ["const", "async", "unsafe", "safe", "default"]
+            .iter()
+            .find_map(|qualifier| keyword(source, cursor, qualifier))
+        {
+            cursor = skip_trivia(source, next);
+        } else if source.as_bytes().get(cursor) == Some(&b'$') {
+            // A macro template's metavariable, such as `$vis`, stands for the visibility or a qualifier, and LLVM starts the entry region there.
+            cursor = skip_trivia(
+                source,
+                identifier_end(source, skip_trivia(source, cursor + 1))?,
+            );
+        } else if let Some(next) = keyword(source, cursor, "extern") {
+            cursor = skip_trivia(source, next);
+            if let Some(next) =
+                skip_raw_string(source, cursor).or_else(|| skip_quoted_string(source, cursor))
+            {
+                cursor = skip_trivia(source, next);
+            }
+        } else {
+            break;
+        }
+    }
+    cursor = skip_trivia(source, keyword(source, cursor, "fn")?);
+    // The name, or in a macro template, the metavariable that stands for it.
+    if source.as_bytes().get(cursor) == Some(&b'$') {
+        cursor = skip_trivia(source, cursor + 1);
+    }
+    cursor = identifier_end(source, cursor)?;
+
+    let body = signature_end(source, cursor)?;
+    let mut cursor = skip_trivia(source, body + 1);
+    if let Some(next) = keyword(source, cursor, "async") {
+        cursor = skip_trivia(source, next);
+        if let Some(next) = keyword(source, cursor, "move") {
+            cursor = skip_trivia(source, next);
+        }
+        cursor = punctuation(source, cursor, b'{')?;
+        cursor = empty_match_on_self_end(source, cursor)?;
+        cursor = punctuation(source, cursor, b'}')?;
+    } else {
+        cursor = empty_match_on_self_end(source, cursor)?;
+    }
+    if source.as_bytes().get(cursor) != Some(&b'}') {
+        return None;
+    }
+    Some(UninhabitedFunction {
+        start: index,
+        body,
+        end: cursor + 1,
+    })
+}
+
+/// The offset of the opening brace of the body of the function whose signature continues at `index`, or `None` if it has none, as in a trait's declaration; braces inside parentheses or brackets, such as in an array length, are skipped. Angle brackets are not tracked, as `->` and comparisons make them ambiguous, so a brace at the top level of a generic argument, as in `-> A<{ 1 }>`, is taken for the body, which then does not match: the function is measured, never wrongly excluded. Likewise only ASCII whitespace counts between tokens.
+fn signature_end(source: &str, mut index: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    while index < source.len() {
+        if let Some(next) = skip_non_code(source, index) {
+            index = next;
+            continue;
+        }
+
+        match source.as_bytes()[index] {
+            b'{' if depth == 0 => return Some(index),
+            b';' if depth == 0 => return None,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+        index += source[index..].chars().next().map_or(1, char::len_utf8);
+    }
+
+    None
+}
+
+/// The offset after `match self {}` starting at `index`, past the trivia that follows it.
+fn empty_match_on_self_end(source: &str, index: usize) -> Option<usize> {
+    let mut cursor = skip_trivia(
+        source,
+        keyword(source, skip_trivia(source, index), "match")?,
+    );
+    cursor = skip_trivia(source, keyword(source, cursor, "self")?);
+    cursor = punctuation(source, cursor, b'{')?;
+    punctuation(source, cursor, b'}')
+}
+
+/// The offset after the keyword `word` at `index`, if it is there as a whole word.
+fn keyword(source: &str, index: usize, word: &str) -> Option<usize> {
+    let end = index + word.len();
+    (source[index..].starts_with(word) && is_identifier_boundary_after(source, end)).then_some(end)
+}
+
+/// The offset after the trivia that follows the byte `byte` at `index`, if it is there.
+fn punctuation(source: &str, index: usize, byte: u8) -> Option<usize> {
+    (source.as_bytes().get(index) == Some(&byte)).then(|| skip_trivia(source, index + 1))
+}
+
+/// The offset after the identifier, raw or not, at `index`, if there is one.
+fn identifier_end(source: &str, index: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let start = if bytes.get(index..index + 2) == Some(b"r#") {
+        index + 2
+    } else {
+        index
+    };
+    if !bytes
+        .get(start)
+        .is_some_and(|byte| is_identifier_byte(*byte) && !byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut end = start;
+    while bytes.get(end).is_some_and(|byte| is_identifier_byte(*byte)) {
+        end += 1;
+    }
+    Some(end)
 }
 
 fn is_identifier_boundary_before(source: &str, index: usize) -> bool {
@@ -626,16 +829,21 @@ fn skip_character_literal(source: &str, index: usize) -> Option<usize> {
         _ => return None,
     };
 
+    // An escape, or one character, then the closing quote; anything else, such as `'a` or `'label:`, is a lifetime or a label.
     let mut cursor = quote + 1;
-    while cursor < bytes.len() && bytes[cursor] != b'\n' {
-        match bytes[cursor] {
-            b'\\' => cursor = (cursor + 2).min(bytes.len()),
-            b'\'' => return Some(cursor + 1),
-            _ => cursor += 1,
+    if bytes.get(cursor) == Some(&b'\\') {
+        cursor += 2;
+        while bytes
+            .get(cursor)
+            .is_some_and(|byte| *byte != b'\'' && *byte != b'\n')
+        {
+            cursor += 1;
         }
+    } else {
+        cursor += source[cursor..].chars().next().map_or(0, char::len_utf8);
     }
 
-    None
+    (bytes.get(cursor) == Some(&b'\'')).then_some(cursor + 1)
 }
 
 fn matching_group_end(source: &str, opening: usize, delimiter: u8) -> usize {

@@ -57,6 +57,22 @@ _ => unreachable!("Only JSX events can be mismatched here")
 
 The macro asserts that the path should not be reached; it does not prove that the invariant is correct. Use `unreachable!()` only after checking the invariant against supported inputs. Test valid inputs and the boundary that establishes the invariant; do not manufacture an impossible private state solely to execute the panic. All other source-backed regions must reach 100% coverage.
 
+### Uninhabited functions
+
+A type with no values, such as `enum Never {}`, may still need a trait's methods, and generic code that is instantiated with it instantiates them too, so LLVM reports them; but none can be called, since calling one needs a value of the type. Such a method's regions, starting with its entry region, which LLVM spans over the signature, stay uncovered. Write its body as an empty `match` on `self`:
+
+```rust
+impl Streamable for NotStreamable {
+    fn stream(self) -> impl Future<Output = ()> {
+        async move { match self {} }
+    }
+}
+```
+
+The regions of a function whose body is only `match self {}`, alone or as all of an `async` or `async move` block, with nothing else in it but whitespace and comments, are excluded from coverage. This exclusion is automatic and does not need a marker, because it rests on the compiler, not on the author: an `unreachable!()` asserts a runtime invariant, which the compiler does not check and which may be wrong, while an empty match on `self` is a compile-time proof. It compiles only when `self` is taken by value and its type has no values, since Rust rejects an empty match on a reference or a smart pointer such as `Box<Self>`, so the function cannot run. Anything else stays measured, including a match on `*self`, which can dereference a type with values.
+
+Only the function's entry region, which LLVM starts at its visibility, its qualifiers, a macro template's metavariables such as `$vis`, or `fn`, and the regions in its body are excluded: not its attributes, not a region strictly inside its signature, which a macro may have reused in code of its own, and nothing outside the function. Report lines count these functions separately, each once however many instantiations it has: `excluded: 2 unreachable regions, 1 uninhabited function, 1 file`. The proof covers the function as written; an attribute or procedural macro that rewrites it into code that can run, keeping its spans, has that code excluded too.
+
 ### Excluding files
 
 Some code cannot run in CI, for example raw calls into a headset runtime, a window system, or audio hardware. As a last resort, a package can exclude specific files from the gate in its own `Cargo.toml`:
@@ -154,7 +170,7 @@ The task checks out and patches the downstream repositories as `test:external` d
 
 The runs go in parallel, at most `--jobs` at once, by default the number of CPUs; each consumer builds in its own target directory, under `<target>/consumer-coverage/consumers/<name>/target/`, beside its JSON reports and a `cargo.log` of its output. The task sets each consumer's `CARGO_TARGET_DIR` and Cargo build directory, `CARGO_BUILD_BUILD_DIR`, which cargo-llvm-cov supports from 0.6.20, and clears `CARGO_LLVM_COV_TARGET_DIR`, `CARGO_LLVM_COV_BUILD_DIR`, and `LLVM_PROFILE_FILE` for it, since runs sharing a directory remove each other's profiles. Every run is a full instrumented build and test run, and parallel builds each use every CPU, so the default trades memory and disk, about a full target directory for each consumer, for time; downstream test suites that use fixed ports or paths can also collide when they run at once. Use `--jobs 1` to run one at a time. A consumer whose tests reach some of this workspace's code only through a race, such as a drop on another thread, reaches it in some runs and not others, so the counts and items can change between runs of the same commits; compare two runs before reading much into a single item. The first build of each consumer takes as long as building it from scratch, and its target directory is kept for the next run. The directories of repositories no longer measured, removed, renamed, or set to `coverage = false`, are kept too, with their old reports; remove them by hand. A run that fails fails the task, naming its log and repeating its last lines, once every other consumer has finished; a consumer's later runs are skipped after one of its runs fails.
 
-The comparison is by source region, among the files this workspace's own report measures, with `test:coverage`'s rules: regions inside `unreachable!()` and files in `[[package.metadata.bake.test.coverage.exclude]]` are left out, and a region counts as reached when any instantiation of it runs. The report lists:
+The comparison is by source region, among the files this workspace's own report measures, with `test:coverage`'s rules: regions inside `unreachable!()`, the regions of uninhabited functions, and files in `[[package.metadata.bake.test.coverage.exclude]]` are left out, and a region counts as reached when any instantiation of it runs. The report lists:
 
 - the regions any consumer's build contains that this workspace's tests cover but no consumer's tests reach, by item: a function with its closures and the generic arguments of its type and itself folded in, at its source file and first line, with `all N regions` or the spans of those that are unreached;
 - those that consumers' builds contain but no run covers at all, neither this workspace's tests nor a consumer's;

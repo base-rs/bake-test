@@ -29,6 +29,14 @@ pub fn generic() {
 fn own_only() {
     fifth();
 }
+
+pub enum Never {}
+
+impl Never {
+    pub fn stream(self) -> u32 {
+        match self {}
+    }
+}
 ";
 
 const TEST_ONLY: &str = "fn helper() {
@@ -146,6 +154,11 @@ fn workspace_report(fixture: &Fixture) -> Value {
                 vec![region(LIBRARY, "unreachable!(\"never\")", 0)],
             ),
             function(
+                "<fixture::Never>::stream",
+                &*lib.to_string_lossy(),
+                vec![region(LIBRARY, "pub fn stream(self) -> u32", 0)],
+            ),
+            function(
                 "fixture::generic::<u8>",
                 &*lib.to_string_lossy(),
                 vec![
@@ -204,6 +217,11 @@ fn consumer_reports(fixture: &Fixture) -> (Value, Value) {
                 "fixture::never",
                 lib,
                 vec![region(LIBRARY, "unreachable!(\"never\")", 0)],
+            ),
+            function(
+                "<fixture::Never>::stream",
+                lib,
+                vec![region(LIBRARY, "pub fn stream(self) -> u32", 0)],
             ),
             // Outside the workspace, and so not read.
             function(
