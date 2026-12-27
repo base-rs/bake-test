@@ -1,13 +1,18 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use super::{checkout, ensure_local_patches_are_selected, normalize_repository, run_cargo};
+use super::{ensure_local_patches_are_selected, normalize_repository, run_cargo};
 use crate::metadata::{ExternalRepository, Package};
 use crate::test_support::{Environment, TemporaryDirectory};
 use bake::Registry;
 use serde_json::json;
 use std::fs;
 use std::path::PathBuf;
+
+/// Check out `repository` for a workspace whose one package is `local`.
+fn checkout(context: &bake::Context, repository: &ExternalRepository) -> bake::Result<PathBuf> {
+    super::checkout(context, repository, &["local"])
+}
 
 fn repository(name: &str, url: &str) -> ExternalRepository {
     ExternalRepository {
@@ -428,7 +433,7 @@ fn follows_a_changed_branch_or_tag_when_reusing_a_checkout() {
         .expect_err("a checkout that must move cannot be fetched")
         .to_string();
     assert!(
-        error.contains("is detached at v1, but Cargo.toml lists \"main\", and fetching it failed, so it cannot be moved there: git fetch --quiet --tags origin failed in"),
+        error.contains("is detached at v1, but Cargo.toml lists \"main\", and fetching it failed, so it cannot be moved there: git fetch --quiet --prune --tags origin failed in"),
         "{error}"
     );
     fs::rename(&moved, &origin).unwrap();
@@ -509,7 +514,10 @@ fn refuses_to_move_a_checkout_with_changes_or_commits_of_its_own() {
     fs::write(path.join("feature.txt"), "local\n").unwrap();
     real_git(&path, &["commit", "--quiet", "-am", "Local feature."]);
     real_git(&path, &["switch", "--quiet", "main"]);
-    assert!(refused(&downstream).contains("and feature has commits that are not on origin (1);"));
+    assert!(
+        refused(&downstream)
+            .contains("and branch \"feature\" has commits that are not on origin (1);")
+    );
 
     real_git(&path, &["switch", "--quiet", "--detach", "HEAD~1"]);
     fs::write(path.join("notes.txt"), "notes\n").unwrap();
@@ -520,7 +528,11 @@ fn refuses_to_move_a_checkout_with_changes_or_commits_of_its_own() {
 
 #[test]
 fn recognizes_only_the_tasks_own_patch_as_its_change() {
-    use super::branch::differs_only_by_task_patches as only;
+    let only = |committed: &str, current: &str| {
+        super::branch::differs_only_by_task_patches(committed, current, &|name, path| {
+            name == "local" || path.starts_with("../")
+        })
+    };
 
     let committed = "[package]\nname = \"downstream\"\n";
     assert!(only(committed, committed));
@@ -567,7 +579,16 @@ fn reports_git_startup_errors_when_reading_where_a_checkout_is() {
     let bin = temporary_directory.path().join("empty-bin");
     fs::create_dir_all(&bin).unwrap();
     environment.set("PATH", &bin);
-    assert!(super::branch::follow(temporary_directory.path(), "main").is_err());
+    let error = super::branch::follow(temporary_directory.path(), "main", &[])
+        .expect_err("Git cannot start")
+        .to_string();
+    assert_eq!(
+        error,
+        format!(
+            "could not run git for-each-ref --points-at=HEAD --format=%(refname:lstrip=2) refs/tags/ in {}: No such file or directory (os error 2)",
+            temporary_directory.path().display()
+        )
+    );
 }
 
 #[cfg(unix)]
@@ -592,18 +613,28 @@ fn reports_git_failures_while_moving_a_checkout() {
     environment.prepend_path(&bin);
     environment.set("BAKE_TEST_REAL_GIT", &real);
     downstream.branch = "feature".to_owned();
+    let moving = format!(
+        "{} is on branch \"main\", but Cargo.toml lists \"feature\", and moving it there failed: ",
+        path.display()
+    );
     for (subcommand, command) in [
         (
             "status",
-            "git status --porcelain=v1 -z --untracked-files=all",
+            "git status --porcelain=v1 -z --untracked-files=all".to_owned(),
         ),
         (
             "rev-list",
-            "git rev-list --count HEAD --not --remotes=origin --tags",
+            "git rev-list --count HEAD --not --remotes=origin --tags".to_owned(),
+        ),
+        (
+            "clean",
+            format!("{moving}git clean --quiet --force -x -- Cargo.lock"),
         ),
         (
             "switch",
-            "git switch --quiet --force-create feature --track refs/remotes/origin/feature",
+            format!(
+                "{moving}git switch --quiet --no-overwrite-ignore --force-create feature --track refs/remotes/origin/feature"
+            ),
         ),
     ] {
         environment.set("BAKE_TEST_GIT_FAIL_SUBCOMMAND", subcommand);
@@ -728,4 +759,137 @@ fn compares_where_a_checkout_is_when_nothing_is_recorded() {
         "main"
     );
     assert_eq!(recorded(&path).as_deref(), Some("main"));
+}
+
+#[cfg(unix)]
+#[test]
+fn reads_a_branch_that_shares_its_name_with_a_tag() {
+    let temporary_directory = TemporaryDirectory::new();
+    let _environment = Environment::new();
+    let root = temporary_directory.path();
+    let origin = origin_repository(root);
+    real_git(&origin, &["branch", "v1", "feature"]);
+    let context = Registry::new().context(root);
+    let mut downstream = repository("downstream", origin.to_str().unwrap());
+    downstream.branch = "v1".to_owned();
+    let path = checkout(&context, &downstream).expect("clone the branch v1");
+    assert_eq!(real_git(&path, &["symbolic-ref", "HEAD"]), "refs/heads/v1");
+
+    // With nothing recorded, the checkout is seen to be on the branch, and kept, offline and with an edit.
+    real_git(&path, &["config", "--unset", "bake-test.branch"]);
+    fs::rename(&origin, root.join("origin-moved")).unwrap();
+    fs::write(path.join("feature.txt"), "edited\n").unwrap();
+    checkout(&context, &downstream).expect("keep the checkout on its branch");
+    assert_eq!(
+        fs::read_to_string(path.join("feature.txt")).unwrap(),
+        "edited\n"
+    );
+    assert_eq!(recorded(&path).as_deref(), Some("v1"));
+}
+
+#[cfg(unix)]
+#[test]
+fn keeps_files_git_ignores_and_refuses_staged_changes_and_other_patches() {
+    let temporary_directory = TemporaryDirectory::new();
+    let _environment = Environment::new();
+    let root = temporary_directory.path();
+    let origin = origin_repository(root);
+    // A branch that tracks a file `main` ignores.
+    real_git(&origin, &["switch", "--quiet", "-c", "ignored"]);
+    fs::create_dir_all(origin.join("target")).unwrap();
+    fs::write(origin.join("target/tracked"), "theirs\n").unwrap();
+    real_git(&origin, &["add", "--force", "target/tracked"]);
+    real_git(&origin, &["commit", "--quiet", "-m", "Track."]);
+    real_git(&origin, &["switch", "--quiet", "main"]);
+    let local = local_package(root);
+    let context = Registry::new().context(root);
+    let mut downstream = repository("downstream", origin.to_str().unwrap());
+    let path = checkout(&context, &downstream).expect("clone main");
+    let moving = |configured: &str| {
+        format!(
+            "{} is on branch \"main\", but Cargo.toml lists \"{configured}\"",
+            path.display()
+        )
+    };
+
+    // An ignored file of the user's that the target tracks stops the move, and is kept.
+    fs::create_dir_all(path.join("target")).unwrap();
+    fs::write(path.join("target/tracked"), "mine\n").unwrap();
+    downstream.branch = "ignored".to_owned();
+    let error = checkout(&context, &downstream)
+        .expect_err("an ignored file in the way should stop the move")
+        .to_string();
+    assert!(
+        error.starts_with(&format!(
+            "{}, and moving it there failed: git switch --quiet --no-overwrite-ignore --force-create ignored",
+            moving("ignored")
+        )),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read_to_string(path.join("target/tracked")).unwrap(),
+        "mine\n"
+    );
+    assert_eq!(
+        real_git(&path, &["symbolic-ref", "--short", "HEAD"]),
+        "main"
+    );
+    fs::remove_dir_all(path.join("target")).unwrap();
+
+    // A staged change is the user's.
+    fs::write(path.join("README.md"), "staged\n").unwrap();
+    real_git(&path, &["add", "README.md"]);
+    downstream.branch = "feature".to_owned();
+    assert!(
+        checkout(&context, &downstream)
+            .expect_err("a staged change should stop the move")
+            .to_string()
+            .contains("changes the task did not make: M \"README.md\";")
+    );
+    real_git(&path, &["reset", "--quiet", "--hard"]);
+
+    // A path patch of the user's, naming no package of this workspace and leading out of external/, is theirs.
+    crate::manifest::patch_checkout(&path, std::slice::from_ref(&local)).unwrap();
+    let patched = fs::read_to_string(path.join("Cargo.toml")).unwrap();
+    fs::write(
+        path.join("Cargo.toml"),
+        format!("{patched}fork = {{ path = \"../../fork\" }}\n"),
+    )
+    .unwrap();
+    assert!(
+        checkout(&context, &downstream)
+            .expect_err("a patch of the user's should stop the move")
+            .to_string()
+            .contains("changes the task did not make: M \"Cargo.toml\";")
+    );
+    // One leading into another checkout is the task's, as are its own and an ignored root lockfile.
+    fs::write(
+        path.join("Cargo.toml"),
+        format!("{patched}other = {{ path = \"../other/crates/other\" }}\n"),
+    )
+    .unwrap();
+    fs::write(path.join(".git/info/exclude"), "/Cargo.lock\n").unwrap();
+    fs::write(path.join("Cargo.lock"), "version = 4\n# updated\n").unwrap();
+    downstream.branch = "locked".to_owned();
+    checkout(&context, &downstream).expect("move to locked");
+    assert_eq!(
+        real_git(&path, &["symbolic-ref", "--short", "HEAD"]),
+        "locked"
+    );
+    assert_eq!(
+        fs::read_to_string(path.join("Cargo.lock")).unwrap(),
+        "version = 4\n"
+    );
+    assert_eq!(real_git(&path, &["status", "--porcelain"]), "");
+
+    downstream.branch = "HEAD".to_owned();
+    assert_eq!(
+        checkout(&context, &downstream)
+            .expect_err("HEAD names no branch or tag")
+            .to_string(),
+        format!(
+            "{} is on branch \"locked\", but Cargo.toml lists \"HEAD\", which names no branch or tag on origin; to pin a commit, make a branch or tag for it",
+            path.display()
+        )
+    );
 }

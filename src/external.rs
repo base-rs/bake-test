@@ -68,10 +68,18 @@ pub(crate) fn prepare<'a>(
         .chain(reached.iter().flatten().copied())
         .collect();
 
+    let own: Vec<&str> = workspace
+        .packages
+        .iter()
+        .map(|package| package.name.as_str())
+        .collect();
     let mut paths = std::collections::HashMap::new();
     for repository in &workspace.external_repositories {
         if needed.contains(&repository.name.as_str()) {
-            paths.insert(repository.name.as_str(), checkout(context, repository)?);
+            paths.insert(
+                repository.name.as_str(),
+                checkout(context, repository, &own)?,
+            );
         }
     }
 
@@ -135,7 +143,12 @@ fn read_metadata(checkout: &Path) -> Result<Value> {
     })
 }
 
-fn checkout(context: &bake::Context, repository: &ExternalRepository) -> Result<PathBuf> {
+/// Clone `repository` into `external/<name>/`, or reuse its checkout there, following a change to its `branch`; `own` names this workspace's packages.
+fn checkout(
+    context: &bake::Context,
+    repository: &ExternalRepository,
+    own: &[&str],
+) -> Result<PathBuf> {
     let external_root = context.root().join("external");
     let destination = external_root.join(&repository.name);
     if destination.exists() {
@@ -146,7 +159,7 @@ fn checkout(context: &bake::Context, repository: &ExternalRepository) -> Result<
             )));
         }
         ensure_origin(&destination, &repository.repository)?;
-        branch::follow(&destination, &repository.branch)?;
+        branch::follow(&destination, &repository.branch, own)?;
         return Ok(destination);
     }
 

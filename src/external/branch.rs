@@ -4,7 +4,7 @@
 //! Moving a reused checkout to the branch or tag its entry configures, when the entry has changed.
 
 use bake::{Error, Result};
-use std::path::Path;
+use std::path::{Component, Path};
 use std::process::Command;
 use toml_edit::{DocumentMut, Item};
 
@@ -13,15 +13,15 @@ const RECORD: &str = "bake-test.branch";
 
 /// Follow a change to the entry's `branch` in the reused `checkout`: when `configured` is the branch or tag recorded at the last clone or move, leave the checkout as it is, wherever its user has switched it; otherwise, or when nothing is recorded, move it to `configured` unless it is already there, and record `configured`.
 ///
-/// Both are read locally, so a checkout whose entry has not changed is neither fetched nor changed. Moving it discards only the changes the tasks make themselves, the patch in the root `Cargo.toml` and the root `Cargo.lock`, which the task then makes again; it refuses, naming what is in the way, when the checkout has any other change, untracked files, or commits that are not on `origin`.
-pub(super) fn follow(checkout: &Path, configured: &str) -> Result<()> {
+/// Both are read locally, so a checkout whose entry has not changed is neither fetched nor changed. Moving it discards only the changes the tasks make themselves, the patch in the root `Cargo.toml` and the root `Cargo.lock`, which the task then makes again; it refuses, naming what is in the way, when the checkout has any other change, untracked files, or commits that are not on `origin`. `own` names this workspace's packages, which the task patches in.
+pub(super) fn follow(checkout: &Path, configured: &str, own: &[&str]) -> Result<()> {
     let recorded = git(checkout, &["config", "--get", RECORD]).ok();
     if recorded.as_deref().map(str::trim) == Some(configured) {
         return Ok(());
     }
     let at = position(checkout)?;
     if !at.is(configured) {
-        move_to(checkout, configured, &at)?;
+        move_to(checkout, configured, &at, own)?;
     }
     record(checkout, configured)
 }
@@ -31,7 +31,7 @@ pub(super) fn record(checkout: &Path, configured: &str) -> Result<()> {
     git(checkout, &["config", RECORD, configured]).map(drop)
 }
 
-fn move_to(checkout: &Path, configured: &str, at: &Position) -> Result<()> {
+fn move_to(checkout: &Path, configured: &str, at: &Position, own: &[&str]) -> Result<()> {
     let moving = || {
         format!(
             "{} is {}, but Cargo.toml lists {configured:?}",
@@ -45,7 +45,6 @@ fn move_to(checkout: &Path, configured: &str, at: &Position) -> Result<()> {
         &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
     )?;
     let mut restore = Vec::new();
-    let mut clean = None;
     let mut others = Vec::new();
     let mut entries = changes.split('\0').filter(|entry| !entry.is_empty());
     while let Some(entry) = entries.next() {
@@ -56,9 +55,9 @@ fn move_to(checkout: &Path, configured: &str, at: &Position) -> Result<()> {
             entries.next();
         }
         match (status, path) {
-            (" M ", "Cargo.toml") if only_task_patches(checkout) => restore.push(path),
+            (" M ", "Cargo.toml") if only_task_patches(checkout, own) => restore.push(path),
             (" M ", "Cargo.lock") => restore.push(path),
-            ("?? ", "Cargo.lock") => clean = Some(path),
+            ("?? ", "Cargo.lock") => {}
             _ => others.push(format!("{} {path:?}", status.trim())),
         }
     }
@@ -70,7 +69,11 @@ fn move_to(checkout: &Path, configured: &str, at: &Position) -> Result<()> {
         )));
     }
 
-    git(checkout, &["fetch", "--quiet", "--tags", "origin"]).map_err(|error| {
+    git(
+        checkout,
+        &["fetch", "--quiet", "--prune", "--tags", "origin"],
+    )
+    .map_err(|error| {
         Error::new(format!(
             "{}, and fetching it failed, so it cannot be moved there: {error}",
             moving()
@@ -78,11 +81,16 @@ fn move_to(checkout: &Path, configured: &str, at: &Position) -> Result<()> {
     })?;
     let branch = format!("refs/remotes/origin/{configured}");
     let tag = format!("refs/tags/{configured}");
-    let target = if exists(checkout, &branch) {
-        Target::Branch(branch)
+    let target = if configured == "HEAD" {
+        None
+    } else if exists(checkout, &branch) {
+        Some(Target::Branch(branch))
     } else if exists(checkout, &tag) {
-        Target::Tag(tag)
+        Some(Target::Tag(tag))
     } else {
+        None
+    };
+    let Some(target) = target else {
         return Err(Error::new(format!(
             "{}, which names no branch or tag on origin; to pin a commit, make a branch or tag for it",
             moving()
@@ -90,11 +98,11 @@ fn move_to(checkout: &Path, configured: &str, at: &Position) -> Result<()> {
     };
 
     let local = format!("refs/heads/{configured}");
-    let mut unpublished = vec!["HEAD"];
+    let mut unpublished = vec![("HEAD", "HEAD".to_owned())];
     if matches!(target, Target::Branch(_)) && exists(checkout, &local) {
-        unpublished.push(&local);
+        unpublished.push((&local, format!("branch {configured:?}")));
     }
-    for revision in unpublished {
+    for (revision, label) in unpublished {
         let commits = git(
             checkout,
             &[
@@ -110,7 +118,7 @@ fn move_to(checkout: &Path, configured: &str, at: &Position) -> Result<()> {
             return Err(Error::new(format!(
                 "{}, and {} has commits that are not on origin ({}); push or move them, or move the directory, before running again",
                 moving(),
-                revision.trim_start_matches("refs/heads/"),
+                label,
                 commits.trim()
             )));
         }
@@ -120,22 +128,38 @@ fn move_to(checkout: &Path, configured: &str, at: &Position) -> Result<()> {
     if !restore.is_empty() {
         commands.push([&["checkout", "--quiet", "HEAD", "--"][..], &restore].concat());
     }
-    if let Some(path) = clean {
-        commands.push(vec!["clean", "--quiet", "--force", "--", path]);
-    }
+    // An untracked or ignored root lockfile is the task's; the switch must not stop at it, or keep it.
+    commands.push(vec![
+        "clean",
+        "--quiet",
+        "--force",
+        "-x",
+        "--",
+        "Cargo.lock",
+    ]);
+    // An ignored file that the target tracks stops the switch rather than being overwritten.
     commands.push(match &target {
         Target::Branch(remote) => vec![
             "switch",
             "--quiet",
+            "--no-overwrite-ignore",
             "--force-create",
             configured,
             "--track",
             remote,
         ],
-        Target::Tag(tag) => vec!["switch", "--quiet", "--detach", tag],
+        Target::Tag(tag) => vec![
+            "switch",
+            "--quiet",
+            "--no-overwrite-ignore",
+            "--detach",
+            tag,
+        ],
     });
     for arguments in commands {
-        git(checkout, &arguments)?;
+        git(checkout, &arguments).map_err(|error| {
+            Error::new(format!("{}, and moving it there failed: {error}", moving()))
+        })?;
     }
     Ok(())
 }
@@ -171,13 +195,30 @@ enum Target {
 }
 
 fn position(checkout: &Path) -> Result<Position> {
-    match git(checkout, &["symbolic-ref", "--quiet", "--short", "HEAD"]) {
-        Ok(branch) => Ok(Position::Branch(branch.trim().to_owned())),
+    // In full, as `--short` would shorten `refs/heads/v1` to `heads/v1` when a tag `v1` exists too.
+    match git(checkout, &["symbolic-ref", "--quiet", "HEAD"]) {
+        Ok(reference) => {
+            let reference = reference.trim();
+            Ok(Position::Branch(
+                reference
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(reference)
+                    .to_owned(),
+            ))
+        }
         Err(_) => Ok(Position::Detached(
-            git(checkout, &["tag", "--points-at", "HEAD"])?
-                .lines()
-                .map(str::to_owned)
-                .collect(),
+            git(
+                checkout,
+                &[
+                    "for-each-ref",
+                    "--points-at=HEAD",
+                    "--format=%(refname:lstrip=2)",
+                    "refs/tags/",
+                ],
+            )?
+            .lines()
+            .map(str::to_owned)
+            .collect(),
         )),
     }
 }
@@ -186,18 +227,36 @@ fn exists(checkout: &Path, reference: &str) -> bool {
     git(checkout, &["show-ref", "--verify", "--quiet", reference]).is_ok()
 }
 
-/// Whether the root `Cargo.toml` differs from `HEAD`'s only by what the task's patch adds: `[patch.crates-io]` entries that give nothing but a `path`, and the `[patch]` tables holding them. A manifest that cannot be read counts as changed otherwise.
-fn only_task_patches(checkout: &Path) -> bool {
+/// Whether the root `Cargo.toml` differs from `HEAD`'s only by what the task's patch adds: `[patch.crates-io]` entries that give nothing but a `path`, and the `[patch]` tables holding them, where the entry names one of `own`, this workspace's packages, or its path leads into another directory of `external/`, as for a package of another checkout. A manifest that cannot be read counts as changed otherwise.
+fn only_task_patches(checkout: &Path, own: &[&str]) -> bool {
     match (
         git(checkout, &["show", "HEAD:Cargo.toml"]),
         std::fs::read_to_string(checkout.join("Cargo.toml")),
     ) {
-        (Ok(committed), Ok(current)) => differs_only_by_task_patches(&committed, &current),
+        (Ok(committed), Ok(current)) => {
+            differs_only_by_task_patches(&committed, &current, &|name, path| {
+                own.contains(&name) || into_another_checkout(path)
+            })
+        }
         _ => false,
     }
 }
 
-pub(super) fn differs_only_by_task_patches(committed: &str, current: &str) -> bool {
+/// Whether the relative `path`, from a checkout, leads into another directory beside it in `external/`.
+fn into_another_checkout(path: &str) -> bool {
+    let components: Vec<_> = Path::new(path).components().collect();
+    matches!(
+        components[..],
+        [Component::ParentDir, Component::Normal(_), ..]
+    )
+}
+
+/// Whether `current` is `committed` with only `[patch.crates-io]` entries added that give nothing but a `path` and that `task` says the task makes, given the entry's name and path, and the `[patch]` tables holding them.
+pub(super) fn differs_only_by_task_patches(
+    committed: &str,
+    current: &str,
+    task: &dyn Fn(&str, &str) -> bool,
+) -> bool {
     let (Ok(committed), Ok(mut current)) = (
         committed.parse::<DocumentMut>(),
         current.parse::<DocumentMut>(),
@@ -213,7 +272,11 @@ pub(super) fn differs_only_by_task_patches(committed: &str, current: &str) -> bo
                 .filter(|(name, item)| {
                     committed_crates_io.is_none_or(|committed| committed.get(name).is_none())
                         && item.as_inline_table().is_some_and(|table| {
-                            table.len() == 1 && table.get("path").is_some_and(|path| path.is_str())
+                            table.len() == 1
+                                && table
+                                    .get("path")
+                                    .and_then(|path| path.as_str())
+                                    .is_some_and(|path| task(name, path))
                         })
                 })
                 .map(|(name, _)| name.to_owned())
@@ -238,7 +301,14 @@ fn git(checkout: &Path, arguments: &[&str]) -> Result<String> {
         .arg("-C")
         .arg(checkout)
         .args(arguments)
-        .output()?;
+        .output()
+        .map_err(|error| {
+            Error::new(format!(
+                "could not run git {} in {}: {error}",
+                arguments.join(" "),
+                checkout.display()
+            ))
+        })?;
     if !output.status.success() {
         return Err(Error::new(format!(
             "git {} failed in {}: {}",
