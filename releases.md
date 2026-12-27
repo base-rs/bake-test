@@ -1,9 +1,24 @@
 # Releases
 
-## Unreleased
+## v0.4.0
+
+**Breaking changes**
+
+- an external entry, `[[workspace.metadata.bake.test.external]]` or `[[package.metadata.bake.test.external]]`, with a key other than `repository`, `branch`, `name`, `patch`, `coverage`, or `arguments` now fails `test:external`, `test:external:list`, and `test:coverage:consumers` with an error naming the key, where it was ignored, so that a mistyped key such as `patches` cannot silently leave a repository unpatched; remove or correct the key. ([#54](https://github.com/base-rs/bake-test/pull/54))
+- checkout names that start with a hyphen, explicit or derived from the repository URL, are now rejected; set a `name` that does not. The `bake` requirement is now `>=0.29`. ([834d3a2](https://github.com/base-rs/bake-test/commit/834d3a28f982af5aa1a78439cd003bc494f491f1))
+
+**Changes**
 
 - Accept any `bake` from 0.20, without an upper bound, so that a task package and the task libraries it links keep resolving to one `bake` when a new major version is released, rather than registering tasks with two.
 - Recommend an open-ended minimum requirement when adding `bake-test` to a task package, and note that projects using `base-project` already link it.
+- Add `test:coverage:consumers`, which reports the code this workspace's tests cover but no downstream repository's tests reach. ([#54](https://github.com/base-rs/bake-test/pull/54))
+- Add `test:external:list`, which prints the configured downstream repositories' checkout names as a JSON array, and `test:external --name`, which tests one of them, and test each repository in a job of its own in the canonical external workflow; this raises the minimum `bake` to 0.29, and rejects checkout names that start with a hyphen (#53). ([834d3a2](https://github.com/base-rs/bake-test/commit/834d3a28f982af5aa1a78439cd003bc494f491f1))
+- Give every step of the canonical test and external workflows a timeout, 5 minutes, or 10 for the coverage run and the downstream tests, so that a stalled step fails in minutes rather than at its job's timeout. ([#52](https://github.com/base-rs/bake-test/pull/52))
+- Update bake to 0.30 and bake-cargo to 0.14, and drop the conversion allowance. ([#51](https://github.com/base-rs/bake-test/pull/51))
+- Build the test hooks from closures, so they compile with bake 0.30's Task::new. ([#50](https://github.com/base-rs/bake-test/pull/50))
+- Update the task tooling to bake 0.25, bake-cargo 0.13.1, and base-project 0.1.16. ([#49](https://github.com/base-rs/bake-test/pull/49))
+- Run tasks with bake::main(), which reports errors through base-console. ([#48](https://github.com/base-rs/bake-test/pull/48))
+- Accept any `bake` from 0.20, without an upper bound. ([#47](https://github.com/base-rs/bake-test/pull/47))
 
 ## v0.3.12
 
