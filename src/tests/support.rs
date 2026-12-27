@@ -84,6 +84,7 @@ impl Environment {
             "GIT_DIR",
             "GIT_INDEX_FILE",
             "GIT_CEILING_DIRECTORIES",
+            "GIT_CONFIG_PARAMETERS",
         ];
         let original = keys
             .iter()

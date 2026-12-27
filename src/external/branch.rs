@@ -27,7 +27,7 @@ pub(super) fn follow(checkout: &Path, configured: &str, own: &[&str]) -> Result<
             return Err(error);
         }
         eprintln!(
-            "warning: {error}; it records no branch, as a checkout cloned by bake-test 0.4.0 or earlier, so it is kept as it is"
+            "warning: {error}; it records no branch, as a checkout cloned by bake-test 0.4.0 or earlier, so this run keeps it as it is"
         );
         return Ok(());
     }
@@ -36,13 +36,8 @@ pub(super) fn follow(checkout: &Path, configured: &str, own: &[&str]) -> Result<
 
 /// The entry's `branch` that `checkout` records it follows, if any, from its own configuration alone.
 fn recorded(checkout: &Path) -> Result<Option<String>> {
-    let arguments = ["config", "--local", "--get", RECORD];
-    let output = run(checkout, &arguments)?;
-    if output.status.code() == Some(1) {
-        return Ok(None);
-    }
-    let value = checked(checkout, &arguments, output)?;
-    Ok(Some(value.strip_suffix('\n').unwrap_or(&value).to_owned()))
+    let value = optional(checkout, &["config", "--local", "--get", RECORD])?;
+    Ok(value.map(|value| value.strip_suffix('\n').unwrap_or(&value).to_owned()))
 }
 
 /// Record `configured` as the entry's `branch` that `checkout` follows.
@@ -65,7 +60,8 @@ fn move_to(checkout: &Path, configured: &str, at: &Position, own: &[&str]) -> Re
     let failed =
         |error: Error| Error::new(format!("{}, and moving it there failed: {error}", moving()));
     let keep = format!(
-        "move the directory, or run `git config bake-test.branch {configured}` in it to keep it where it is, before running again"
+        "move the directory, or run `git config bake-test.branch {}` in it to keep it where it is",
+        quoted(configured)
     );
     let no_target = || {
         Error::new(format!(
@@ -79,7 +75,14 @@ fn move_to(checkout: &Path, configured: &str, at: &Position, own: &[&str]) -> Re
 
     let changes = git(
         checkout,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        // Submodules are compared whatever the configuration says, as a switch may move them.
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
     )
     .map_err(failed)?;
     let mut restore = Vec::new();
@@ -171,6 +174,22 @@ fn move_to(checkout: &Path, configured: &str, at: &Position, own: &[&str]) -> Re
         }
     }
 
+    // `--track` needs origin's configured refspecs to map the branch, which a single-branch clone's do not; this is checked before anything changes.
+    if matches!(target, Target::Branch(_)) {
+        let mapped = format!("refs/heads/{configured}:refs/remotes/origin/{configured}");
+        let refspecs =
+            optional(checkout, &["config", "--get-all", "remote.origin.fetch"]).map_err(failed)?;
+        if !refspecs.unwrap_or_default().lines().any(|refspec| {
+            let refspec = refspec.strip_prefix('+').unwrap_or(refspec);
+            refspec == "refs/heads/*:refs/remotes/origin/*" || refspec == mapped
+        }) {
+            return Err(Error::new(format!(
+                "{}, and its `remote.origin.fetch` does not map origin's branches to `refs/remotes/origin/`, as a single-branch clone's does not; run `git remote set-branches origin '*'` in it, {keep}",
+                moving()
+            )));
+        }
+    }
+
     let mut commands = Vec::new();
     if !restore.is_empty() {
         commands.push([&["checkout", "--quiet", "HEAD", "--"][..], &restore].concat());
@@ -246,8 +265,8 @@ enum Target {
 
 fn position(checkout: &Path) -> Result<Position> {
     // In full, as `--short` would shorten `refs/heads/v1` to `heads/v1` when a tag `v1` exists too.
-    match git(checkout, &["symbolic-ref", "--quiet", "HEAD"]) {
-        Ok(reference) => {
+    match optional(checkout, &["symbolic-ref", "--quiet", "HEAD"])? {
+        Some(reference) => {
             let reference = reference.trim();
             Ok(Position::Branch(
                 reference
@@ -256,7 +275,7 @@ fn position(checkout: &Path) -> Result<Position> {
                     .to_owned(),
             ))
         }
-        Err(_) => Ok(Position::Detached(
+        None => Ok(Position::Detached(
             git(
                 checkout,
                 &[
@@ -357,6 +376,27 @@ pub(super) fn differs_only_by_task_patches(
         table.set_implicit(committed.is_implicit());
     }
     current.to_string() == committed.to_string()
+}
+
+/// `value` as one word for a POSIX shell, quoted unless it needs no quoting.
+fn quoted(value: &str) -> String {
+    if value
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || "+-./@_".contains(character))
+    {
+        value.to_owned()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+/// Run Git in `checkout` and return its output, or `None` when it exits with 1, as `config --get` does for an unset key and `symbolic-ref --quiet` for a detached `HEAD`.
+fn optional(checkout: &Path, arguments: &[&str]) -> Result<Option<String>> {
+    let output = run(checkout, arguments)?;
+    if output.status.code() == Some(1) {
+        return Ok(None);
+    }
+    checked(checkout, arguments, output).map(Some)
 }
 
 /// Run Git in `checkout` and return its output, or an error naming the command and what Git wrote to stderr.

@@ -277,6 +277,8 @@ fn git_environment() -> Environment {
     let environment = Environment::new();
     environment.set("GIT_CONFIG_GLOBAL", "/dev/null");
     environment.set("GIT_CONFIG_NOSYSTEM", "1");
+    environment.remove("GIT_CONFIG_PARAMETERS");
+    environment.remove("GIT_CONFIG_COUNT");
     environment
 }
 
@@ -483,7 +485,7 @@ fn refuses_to_move_a_checkout_with_changes_or_commits_of_its_own() {
     assert_eq!(
         refused(&downstream),
         format!(
-            "{moving}, and it has changes the task did not make: M \"README.md\", ?? \"notes.txt\"; commit or discard them, move the directory, or run `git config bake-test.branch feature` in it to keep it where it is, before running again"
+            "{moving}, and it has changes the task did not make: M \"README.md\", ?? \"notes.txt\"; commit or discard them, move the directory, or run `git config bake-test.branch feature` in it to keep it where it is"
         )
     );
     assert_eq!(
@@ -513,7 +515,7 @@ fn refuses_to_move_a_checkout_with_changes_or_commits_of_its_own() {
     assert_eq!(
         refused(&downstream),
         format!(
-            "{moving}, and HEAD has commits that no branch on origin or tag holds (1); push or move them, move the directory, or run `git config bake-test.branch feature` in it to keep it where it is, before running again"
+            "{moving}, and HEAD has commits that no branch on origin or tag holds (1); push or move them, move the directory, or run `git config bake-test.branch feature` in it to keep it where it is"
         )
     );
     real_git(&path, &["reset", "--quiet", "--hard", "origin/main"]);
@@ -629,7 +631,9 @@ fn reports_git_failures_while_moving_a_checkout() {
     for (subcommand, command) in [
         (
             "status",
-            format!("{moving}git status --porcelain=v1 -z --untracked-files=all"),
+            format!(
+                "{moving}git status --porcelain=v1 -z --untracked-files=all --ignore-submodules=none"
+            ),
         ),
         (
             "rev-list",
@@ -658,6 +662,20 @@ fn reports_git_failures_while_moving_a_checkout() {
             )
         );
     }
+
+    environment.set(
+        "BAKE_TEST_GIT_FAIL_SUBCOMMAND",
+        "config remote.origin.fetch",
+    );
+    assert_eq!(
+        checkout(&context, &downstream)
+            .expect_err("the refspecs cannot be read")
+            .to_string(),
+        format!(
+            "{moving}git config --get-all remote.origin.fetch failed in {}: fake config failure",
+            path.display()
+        )
+    );
 
     // A manifest whose committed version cannot be read counts as changed by someone else.
     crate::manifest::patch_checkout(&path, std::slice::from_ref(&local)).unwrap();
@@ -719,6 +737,35 @@ fn reports_git_failures_while_moving_a_checkout() {
             path.display()
         )
     );
+    // HEAD cannot be read, other than by being detached.
+    environment.set("BAKE_TEST_GIT_FAIL_SUBCOMMAND", "symbolic-ref");
+    assert_eq!(
+        checkout(&context, &downstream)
+            .expect_err("HEAD cannot be read")
+            .to_string(),
+        format!(
+            "git symbolic-ref --quiet HEAD failed in {}: fake symbolic-ref failure",
+            path.display()
+        )
+    );
+
+    // With nothing recorded, a checkout whose move fails is kept, with the task's own changes undone, to be made again.
+    real_git(&path, &["config", "--unset", "bake-test.branch"]);
+    crate::manifest::patch_checkout(&path, std::slice::from_ref(&local)).unwrap();
+    environment.set("BAKE_TEST_GIT_FAIL_SUBCOMMAND", "switch");
+    checkout(&context, &downstream).expect("keep a checkout whose move fails");
+    assert_eq!(real_git(&path, &["tag", "--points-at", "HEAD"]), "v1");
+    assert_eq!(real_git(&path, &["status", "--porcelain"]), "");
+    assert_eq!(recorded(&path), None);
+
+    // And so is one that cannot be fetched.
+    environment.remove("BAKE_TEST_GIT_FAIL_SUBCOMMAND");
+    let moved = root.join("origin-moved");
+    fs::rename(&origin, &moved).unwrap();
+    checkout(&context, &downstream).expect("keep a checkout that cannot be fetched");
+    assert_eq!(real_git(&path, &["tag", "--points-at", "HEAD"]), "v1");
+    assert_eq!(recorded(&path), None);
+    fs::rename(&moved, &origin).unwrap();
 }
 
 #[cfg(unix)]
@@ -1047,7 +1094,7 @@ fn prunes_deleted_branches_and_resets_a_lagging_local_branch() {
             .expect_err("a commit that only a deleted branch held should stop the move")
             .to_string(),
         format!(
-            "{} is on branch \"gone\", but Cargo.toml lists \"main\", and HEAD has commits that no branch on origin or tag holds (1); push or move them, move the directory, or run `git config bake-test.branch main` in it to keep it where it is, before running again",
+            "{} is on branch \"gone\", but Cargo.toml lists \"main\", and HEAD has commits that no branch on origin or tag holds (1); push or move them, move the directory, or run `git config bake-test.branch main` in it to keep it where it is",
             path.display()
         )
     );
@@ -1168,6 +1215,141 @@ fn reports_a_record_that_cannot_be_read_and_lists_a_few_changes() {
         .to_string();
     assert!(
         error.contains("?? \"new-09\", and 2 more; commit or discard them"),
+        "{error}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_to_move_past_a_submodule_with_work_the_configuration_hides() {
+    let temporary_directory = TemporaryDirectory::new();
+    let environment = git_environment();
+    environment.set("GIT_CONFIG_COUNT", "1");
+    environment.set("GIT_CONFIG_KEY_0", "protocol.file.allow");
+    environment.set("GIT_CONFIG_VALUE_0", "always");
+    let root = temporary_directory.path();
+    let origin = origin_repository(root);
+    let library = root.join("library");
+    fs::create_dir_all(&library).unwrap();
+    real_git(&library, &["init", "--quiet"]);
+    real_git(
+        &library,
+        &["commit", "--quiet", "--allow-empty", "-m", "First."],
+    );
+    real_git(&origin, &["switch", "--quiet", "-c", "with-library"]);
+    real_git(
+        &origin,
+        &[
+            "submodule",
+            "--quiet",
+            "add",
+            library.to_str().unwrap(),
+            "library",
+        ],
+    );
+    real_git(&origin, &["commit", "--quiet", "-m", "Library."]);
+    real_git(
+        &library,
+        &["commit", "--quiet", "--allow-empty", "-m", "Second."],
+    );
+    real_git(&origin, &["switch", "--quiet", "-c", "bumped"]);
+    real_git(&origin.join("library"), &["pull", "--quiet"]);
+    real_git(&origin, &["commit", "--quiet", "-am", "Bump."]);
+    real_git(&origin, &["switch", "--quiet", "main"]);
+    let context = Registry::new().context(root);
+    let mut downstream = repository("downstream", origin.to_str().unwrap());
+    downstream.branch = "with-library".to_owned();
+    let path = checkout(&context, &downstream).expect("clone with-library");
+    real_git(&path, &["submodule", "--quiet", "update", "--init"]);
+    real_git(
+        &path.join("library"),
+        &["commit", "--quiet", "--allow-empty", "-m", "Local."],
+    );
+    let local = real_git(&path.join("library"), &["rev-parse", "HEAD"]);
+    // Settings that hide the submodule's work from `status` and have `switch` move it.
+    environment.set("GIT_CONFIG_COUNT", "3");
+    environment.set("GIT_CONFIG_KEY_1", "diff.ignoreSubmodules");
+    environment.set("GIT_CONFIG_VALUE_1", "all");
+    environment.set("GIT_CONFIG_KEY_2", "submodule.recurse");
+    environment.set("GIT_CONFIG_VALUE_2", "true");
+
+    downstream.branch = "bumped".to_owned();
+    let error = checkout(&context, &downstream)
+        .expect_err("work in a submodule should stop the move")
+        .to_string();
+    assert!(
+        error.contains("changes the task did not make: M \"library\";"),
+        "{error}"
+    );
+    assert_eq!(
+        real_git(&path.join("library"), &["rev-parse", "HEAD"]),
+        local
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_to_move_a_single_branch_checkout_and_quotes_the_way_to_keep_it() {
+    let temporary_directory = TemporaryDirectory::new();
+    let _environment = git_environment();
+    let root = temporary_directory.path();
+    let origin = origin_repository(root);
+    real_git(&origin, &["branch", "it's", "feature"]);
+    let local = local_package(root);
+    let context = Registry::new().context(root);
+    let mut downstream = repository("downstream", origin.to_str().unwrap());
+    let path = checkout(&context, &downstream).expect("clone main");
+    real_git(
+        &path,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/main:refs/remotes/origin/main",
+        ],
+    );
+    crate::manifest::patch_checkout(&path, std::slice::from_ref(&local)).unwrap();
+    let patched = fs::read_to_string(path.join("Cargo.toml")).unwrap();
+    downstream.branch = "feature".to_owned();
+    assert_eq!(
+        checkout(&context, &downstream)
+            .expect_err("a single-branch checkout cannot track another branch")
+            .to_string(),
+        format!(
+            "{} is on branch \"main\", but Cargo.toml lists \"feature\", and its `remote.origin.fetch` does not map origin's branches to `refs/remotes/origin/`, as a single-branch clone's does not; run `git remote set-branches origin '*'` in it, move the directory, or run `git config bake-test.branch feature` in it to keep it where it is",
+            path.display()
+        )
+    );
+    // Nothing changed before the refusal.
+    assert_eq!(
+        fs::read_to_string(path.join("Cargo.toml")).unwrap(),
+        patched
+    );
+
+    // A refspec for the one branch is enough.
+    real_git(
+        &path,
+        &[
+            "config",
+            "--add",
+            "remote.origin.fetch",
+            "+refs/heads/feature:refs/remotes/origin/feature",
+        ],
+    );
+    checkout(&context, &downstream).expect("move to feature");
+    assert_eq!(
+        real_git(&path, &["rev-parse", "--abbrev-ref", "feature@{upstream}"]),
+        "origin/feature"
+    );
+
+    fs::write(path.join("notes.txt"), "notes\n").unwrap();
+    downstream.branch = "it's".to_owned();
+    let error = checkout(&context, &downstream)
+        .expect_err("an untracked file should stop the move")
+        .to_string();
+    assert!(
+        error.ends_with(
+            "or run `git config bake-test.branch 'it'\\''s'` in it to keep it where it is"
+        ),
         "{error}"
     );
 }

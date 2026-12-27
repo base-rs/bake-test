@@ -181,13 +181,21 @@ fn checkout(
     branch::record(&destination, &repository.branch).map(|()| destination)
 }
 
-/// Git, without the variables that point it at a repository, such as those a hook sets, which would turn its commands on another repository than the checkout.
+/// Git, without the variables that point it at a repository or its objects, such as those a hook sets, which would turn its commands on another repository than the checkout: those `git rev-parse --local-env-vars` lists, but for the ones that set configuration.
 fn git() -> Command {
     let mut command = Command::new("git");
     for variable in [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_OBJECT_DIRECTORY",
         "GIT_DIR",
         "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_GRAFT_FILE",
         "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
         "GIT_COMMON_DIR",
     ] {
         command.env_remove(variable);
