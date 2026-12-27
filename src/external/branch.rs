@@ -15,7 +15,7 @@ const RECORD: &str = "bake-test.branch";
 ///
 /// Both are read locally, so a checkout whose entry has not changed is neither fetched nor changed. Moving it discards only the changes the tasks make themselves, the patch in the root `Cargo.toml` and the root `Cargo.lock`, which the task then makes again; it refuses, naming what is in the way, when the checkout has any other change, untracked files, or commits that are not on `origin`. `own` names this workspace's packages, which the task patches in.
 pub(super) fn follow(checkout: &Path, configured: &str, own: &[&str]) -> Result<()> {
-    let recorded = git(checkout, &["config", "--get", RECORD]).ok();
+    let recorded = git(checkout, &["config", "--local", "--get", RECORD]).ok();
     if recorded.as_deref().map(str::trim) == Some(configured) {
         return Ok(());
     }
@@ -28,7 +28,11 @@ pub(super) fn follow(checkout: &Path, configured: &str, own: &[&str]) -> Result<
 
 /// Record `configured` as the entry's `branch` that `checkout` follows.
 pub(super) fn record(checkout: &Path, configured: &str) -> Result<()> {
-    git(checkout, &["config", RECORD, configured]).map(drop)
+    git(
+        checkout,
+        &["config", "--local", "--replace-all", RECORD, configured],
+    )
+    .map(drop)
 }
 
 fn move_to(checkout: &Path, configured: &str, at: &Position, own: &[&str]) -> Result<()> {
@@ -39,19 +43,34 @@ fn move_to(checkout: &Path, configured: &str, at: &Position, own: &[&str]) -> Re
             at.describe()
         )
     };
+    let failed =
+        |error: Error| Error::new(format!("{}, and moving it there failed: {error}", moving()));
+    let no_target = || {
+        Error::new(format!(
+            "{}, which names neither a branch on origin nor a tag; to pin a commit, make a branch or tag for it",
+            moving()
+        ))
+    };
+    if configured == "HEAD" {
+        return Err(no_target());
+    }
 
     let changes = git(
         checkout,
         &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-    )?;
+    )
+    .map_err(failed)?;
     let mut restore = Vec::new();
     let mut others = Vec::new();
     let mut entries = changes.split('\0').filter(|entry| !entry.is_empty());
     while let Some(entry) = entries.next() {
         let status = entry.get(..3).unwrap_or(entry);
         let path = entry.get(3..).unwrap_or_default();
-        // A rename or copy is followed by the path it came from.
-        if status.starts_with(['R', 'C']) {
+        // A rename or copy, staged or not, is followed by the path it came from.
+        if status
+            .get(..2)
+            .is_some_and(|both| both.contains(['R', 'C']))
+        {
             entries.next();
         }
         match (status, path) {
@@ -69,9 +88,17 @@ fn move_to(checkout: &Path, configured: &str, at: &Position, own: &[&str]) -> Re
         )));
     }
 
+    // Tags are never pruned, whatever the user's configuration, as a local tag may be all that holds a commit.
     git(
         checkout,
-        &["fetch", "--quiet", "--prune", "--tags", "origin"],
+        &[
+            "fetch",
+            "--quiet",
+            "--prune",
+            "--no-prune-tags",
+            "--tags",
+            "origin",
+        ],
     )
     .map_err(|error| {
         Error::new(format!(
@@ -81,20 +108,12 @@ fn move_to(checkout: &Path, configured: &str, at: &Position, own: &[&str]) -> Re
     })?;
     let branch = format!("refs/remotes/origin/{configured}");
     let tag = format!("refs/tags/{configured}");
-    let target = if configured == "HEAD" {
-        None
-    } else if exists(checkout, &branch) {
-        Some(Target::Branch(branch))
+    let target = if exists(checkout, &branch) {
+        Target::Branch(branch)
     } else if exists(checkout, &tag) {
-        Some(Target::Tag(tag))
+        Target::Tag(tag)
     } else {
-        None
-    };
-    let Some(target) = target else {
-        return Err(Error::new(format!(
-            "{}, which names no branch or tag on origin; to pin a commit, make a branch or tag for it",
-            moving()
-        )));
+        return Err(no_target());
     };
 
     let local = format!("refs/heads/{configured}");
@@ -113,12 +132,12 @@ fn move_to(checkout: &Path, configured: &str, at: &Position, own: &[&str]) -> Re
                 "--remotes=origin",
                 "--tags",
             ],
-        )?;
+        )
+        .map_err(failed)?;
         if commits.trim() != "0" {
             return Err(Error::new(format!(
-                "{}, and {} has commits that are not on origin ({}); push or move them, or move the directory, before running again",
+                "{}, and {label} has commits that no branch on origin or tag holds ({}); push or move them, or move the directory, before running again",
                 moving(),
-                label,
                 commits.trim()
             )));
         }
@@ -157,10 +176,13 @@ fn move_to(checkout: &Path, configured: &str, at: &Position, own: &[&str]) -> Re
         ],
     });
     for arguments in commands {
-        git(checkout, &arguments).map_err(|error| {
-            Error::new(format!("{}, and moving it there failed: {error}", moving()))
-        })?;
+        git(checkout, &arguments).map_err(failed)?;
     }
+    eprintln!(
+        "{} was {}; moved it to {configured:?}, which Cargo.toml lists",
+        checkout.display(),
+        at.describe()
+    );
     Ok(())
 }
 

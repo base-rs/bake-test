@@ -72,6 +72,13 @@ impl Environment {
             "BAKE_TEST_GIT_NO_ORIGIN",
             "BAKE_TEST_REAL_GIT",
             "BAKE_TEST_GIT_FAIL_SUBCOMMAND",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "GIT_CONFIG_KEY_1",
+            "GIT_CONFIG_VALUE_1",
         ];
         let original = keys
             .iter()
@@ -203,10 +210,10 @@ if [ "$1" = "clone" ]; then
 	exit 0
 fi
 if [ "$1" = "-C" ] && [ "$3" = "config" ]; then
-	if [ "$4" = "--get" ]; then
+	if [ "$5" = "--get" ]; then
 		cat "$2/.git/fake-recorded" 2>/dev/null || exit 1
 	else
-		printf '%s\n' "$5" > "$2/.git/fake-recorded" || exit 14
+		printf '%s\n' "$7" > "$2/.git/fake-recorded" || exit 14
 	fi
 	exit 0
 fi

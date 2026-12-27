@@ -272,6 +272,14 @@ fn runs_downstream_cargo_commands_and_propagates_failures() {
     );
 }
 
+/// The test environment, with Git reading no global or system configuration, as for the code under test.
+fn git_environment() -> Environment {
+    let environment = Environment::new();
+    environment.set("GIT_CONFIG_GLOBAL", "/dev/null");
+    environment.set("GIT_CONFIG_NOSYSTEM", "1");
+    environment
+}
+
 /// Run a real Git, with no global or system configuration, for setting up test repositories.
 fn real_git(directory: &std::path::Path, arguments: &[&str]) -> String {
     let output = std::process::Command::new("git")
@@ -363,7 +371,7 @@ fn local_package(root: &std::path::Path) -> Package {
 #[test]
 fn follows_a_changed_branch_or_tag_when_reusing_a_checkout() {
     let temporary_directory = TemporaryDirectory::new();
-    let _environment = Environment::new();
+    let _environment = git_environment();
     let root = temporary_directory.path();
     let origin = origin_repository(root);
     let local = local_package(root);
@@ -433,7 +441,7 @@ fn follows_a_changed_branch_or_tag_when_reusing_a_checkout() {
         .expect_err("a checkout that must move cannot be fetched")
         .to_string();
     assert!(
-        error.contains("is detached at v1, but Cargo.toml lists \"main\", and fetching it failed, so it cannot be moved there: git fetch --quiet --prune --tags origin failed in"),
+        error.contains("is detached at v1, but Cargo.toml lists \"main\", and fetching it failed, so it cannot be moved there: git fetch --quiet --prune --no-prune-tags --tags origin failed in"),
         "{error}"
     );
     fs::rename(&moved, &origin).unwrap();
@@ -443,7 +451,7 @@ fn follows_a_changed_branch_or_tag_when_reusing_a_checkout() {
         .expect_err("a commit cannot be configured")
         .to_string();
     assert!(
-        error.ends_with("is detached at v1, but Cargo.toml lists \"0123abc\", which names no branch or tag on origin; to pin a commit, make a branch or tag for it"),
+        error.ends_with("is detached at v1, but Cargo.toml lists \"0123abc\", which names neither a branch on origin nor a tag; to pin a commit, make a branch or tag for it"),
         "{error}"
     );
 }
@@ -452,7 +460,7 @@ fn follows_a_changed_branch_or_tag_when_reusing_a_checkout() {
 #[test]
 fn refuses_to_move_a_checkout_with_changes_or_commits_of_its_own() {
     let temporary_directory = TemporaryDirectory::new();
-    let _environment = Environment::new();
+    let _environment = git_environment();
     let root = temporary_directory.path();
     let origin = origin_repository(root);
     let local = local_package(root);
@@ -505,7 +513,7 @@ fn refuses_to_move_a_checkout_with_changes_or_commits_of_its_own() {
     assert_eq!(
         refused(&downstream),
         format!(
-            "{moving}, and HEAD has commits that are not on origin (1); push or move them, or move the directory, before running again"
+            "{moving}, and HEAD has commits that no branch on origin or tag holds (1); push or move them, or move the directory, before running again"
         )
     );
     real_git(&path, &["reset", "--quiet", "--hard", "origin/main"]);
@@ -515,8 +523,9 @@ fn refuses_to_move_a_checkout_with_changes_or_commits_of_its_own() {
     real_git(&path, &["commit", "--quiet", "-am", "Local feature."]);
     real_git(&path, &["switch", "--quiet", "main"]);
     assert!(
-        refused(&downstream)
-            .contains("and branch \"feature\" has commits that are not on origin (1);")
+        refused(&downstream).contains(
+            "and branch \"feature\" has commits that no branch on origin or tag holds (1);"
+        )
     );
 
     real_git(&path, &["switch", "--quiet", "--detach", "HEAD~1"]);
@@ -574,7 +583,7 @@ fn recognizes_only_the_tasks_own_patch_as_its_change() {
 #[cfg(unix)]
 #[test]
 fn reports_git_startup_errors_when_reading_where_a_checkout_is() {
-    let environment = Environment::new();
+    let environment = git_environment();
     let temporary_directory = TemporaryDirectory::new();
     let bin = temporary_directory.path().join("empty-bin");
     fs::create_dir_all(&bin).unwrap();
@@ -595,7 +604,7 @@ fn reports_git_startup_errors_when_reading_where_a_checkout_is() {
 #[test]
 fn reports_git_failures_while_moving_a_checkout() {
     let temporary_directory = TemporaryDirectory::new();
-    let environment = Environment::new();
+    let environment = git_environment();
     let root = temporary_directory.path();
     let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|directory| directory.join("git"))
@@ -620,11 +629,11 @@ fn reports_git_failures_while_moving_a_checkout() {
     for (subcommand, command) in [
         (
             "status",
-            "git status --porcelain=v1 -z --untracked-files=all".to_owned(),
+            format!("{moving}git status --porcelain=v1 -z --untracked-files=all"),
         ),
         (
             "rev-list",
-            "git rev-list --count HEAD --not --remotes=origin --tags".to_owned(),
+            format!("{moving}git rev-list --count HEAD --not --remotes=origin --tags"),
         ),
         (
             "clean",
@@ -666,7 +675,7 @@ fn reports_git_failures_while_moving_a_checkout() {
             .expect_err("a clone whose branch cannot be recorded should fail")
             .to_string(),
         format!(
-            "git config bake-test.branch main failed in {}: fake config failure",
+            "git config --local --replace-all bake-test.branch main failed in {}: fake config failure",
             root.join("external/other").display()
         )
     );
@@ -682,7 +691,7 @@ fn reports_git_failures_while_moving_a_checkout() {
 #[test]
 fn follows_a_change_to_the_entry_but_not_a_checkout_switched_by_hand() {
     let temporary_directory = TemporaryDirectory::new();
-    let _environment = Environment::new();
+    let _environment = git_environment();
     let root = temporary_directory.path();
     let origin = origin_repository(root);
     let context = Registry::new().context(root);
@@ -732,7 +741,7 @@ fn follows_a_change_to_the_entry_but_not_a_checkout_switched_by_hand() {
 #[test]
 fn compares_where_a_checkout_is_when_nothing_is_recorded() {
     let temporary_directory = TemporaryDirectory::new();
-    let _environment = Environment::new();
+    let environment = git_environment();
     let root = temporary_directory.path();
     let origin = origin_repository(root);
     let context = Registry::new().context(root);
@@ -750,8 +759,11 @@ fn compares_where_a_checkout_is_when_nothing_is_recorded() {
     assert_eq!(recorded(&path).as_deref(), Some("main"));
     real_git(&path, &["checkout", "--quiet", "--", "README.md"]);
 
-    // On another branch, with nothing recorded to say the entry is unchanged: moved to the entry's.
+    // On another branch, with nothing recorded to say the entry is unchanged: moved to the entry's. A value from outside the checkout's own configuration is no record.
     real_git(&path, &["config", "--unset", "bake-test.branch"]);
+    environment.set("GIT_CONFIG_COUNT", "1");
+    environment.set("GIT_CONFIG_KEY_0", "bake-test.branch");
+    environment.set("GIT_CONFIG_VALUE_0", "main");
     real_git(&path, &["switch", "--quiet", "feature"]);
     checkout(&context, &downstream).expect("move to the entry's branch");
     assert_eq!(
@@ -765,7 +777,7 @@ fn compares_where_a_checkout_is_when_nothing_is_recorded() {
 #[test]
 fn reads_a_branch_that_shares_its_name_with_a_tag() {
     let temporary_directory = TemporaryDirectory::new();
-    let _environment = Environment::new();
+    let _environment = git_environment();
     let root = temporary_directory.path();
     let origin = origin_repository(root);
     real_git(&origin, &["branch", "v1", "feature"]);
@@ -791,7 +803,7 @@ fn reads_a_branch_that_shares_its_name_with_a_tag() {
 #[test]
 fn keeps_files_git_ignores_and_refuses_staged_changes_and_other_patches() {
     let temporary_directory = TemporaryDirectory::new();
-    let _environment = Environment::new();
+    let _environment = git_environment();
     let root = temporary_directory.path();
     let origin = origin_repository(root);
     // A branch that tracks a file `main` ignores.
@@ -888,8 +900,107 @@ fn keeps_files_git_ignores_and_refuses_staged_changes_and_other_patches() {
             .expect_err("HEAD names no branch or tag")
             .to_string(),
         format!(
-            "{} is on branch \"locked\", but Cargo.toml lists \"HEAD\", which names no branch or tag on origin; to pin a commit, make a branch or tag for it",
+            "{} is on branch \"locked\", but Cargo.toml lists \"HEAD\", which names neither a branch on origin nor a tag; to pin a commit, make a branch or tag for it",
             path.display()
         )
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn keeps_local_tags_and_reads_tags_whatever_the_git_configuration() {
+    let temporary_directory = TemporaryDirectory::new();
+    let environment = git_environment();
+    environment.set("GIT_CONFIG_COUNT", "2");
+    environment.set("GIT_CONFIG_KEY_0", "fetch.pruneTags");
+    environment.set("GIT_CONFIG_VALUE_0", "true");
+    environment.set("GIT_CONFIG_KEY_1", "column.ui");
+    environment.set("GIT_CONFIG_VALUE_1", "always");
+    let root = temporary_directory.path();
+    let origin = origin_repository(root);
+    // A lightweight tag beside the annotated `v1`.
+    real_git(&origin, &["tag", "light", "main"]);
+    let context = Registry::new().context(root);
+    let mut downstream = repository("downstream", origin.to_str().unwrap());
+    downstream.branch = "light".to_owned();
+    let path = checkout(&context, &downstream).expect("clone the lightweight tag");
+
+    // The entry changes to the other tag the checkout is at: only the record changes, offline.
+    let moved = root.join("origin-moved");
+    fs::rename(&origin, &moved).unwrap();
+    downstream.branch = "v1".to_owned();
+    checkout(&context, &downstream).expect("record the tag the checkout is at");
+    assert_eq!(recorded(&path).as_deref(), Some("v1"));
+    fs::rename(&moved, &origin).unwrap();
+
+    // A commit held only by a local tag survives the fetch and the move.
+    fs::write(path.join("README.md"), "local\n").unwrap();
+    real_git(&path, &["commit", "--quiet", "-am", "Local."]);
+    real_git(&path, &["tag", "mine"]);
+    downstream.branch = "feature".to_owned();
+    checkout(&context, &downstream).expect("move to feature");
+    assert_eq!(
+        real_git(&path, &["symbolic-ref", "--short", "HEAD"]),
+        "feature"
+    );
+    assert_eq!(real_git(&path, &["show", "mine:README.md"]), "local");
+}
+
+#[cfg(unix)]
+#[test]
+fn prunes_deleted_branches_and_resets_a_lagging_local_branch() {
+    let temporary_directory = TemporaryDirectory::new();
+    let _environment = git_environment();
+    let root = temporary_directory.path();
+    let origin = origin_repository(root);
+    real_git(&origin, &["branch", "gone", "feature"]);
+    let context = Registry::new().context(root);
+    let mut downstream = repository("downstream", origin.to_str().unwrap());
+    downstream.branch = "gone".to_owned();
+    let path = checkout(&context, &downstream).expect("clone gone");
+
+    // Once its branch is deleted on origin, HEAD's commit is held by nothing there.
+    real_git(&origin, &["branch", "--quiet", "-D", "gone"]);
+    real_git(&origin, &["branch", "--quiet", "-D", "feature"]);
+    downstream.branch = "main".to_owned();
+    assert_eq!(
+        checkout(&context, &downstream)
+            .expect_err("a commit that only a deleted branch held should stop the move")
+            .to_string(),
+        format!(
+            "{} is on branch \"gone\", but Cargo.toml lists \"main\", and HEAD has commits that no branch on origin or tag holds (1); push or move them, or move the directory, before running again",
+            path.display()
+        )
+    );
+
+    // A local branch of the configured name, behind origin's, is reset to it.
+    real_git(&path, &["switch", "--quiet", "--detach", "origin/main"]);
+    real_git(&path, &["branch", "locked", "origin/locked~1"]);
+    downstream.branch = "locked".to_owned();
+    checkout(&context, &downstream).expect("move to locked");
+    assert_eq!(
+        real_git(&path, &["rev-parse", "locked"]),
+        real_git(&path, &["rev-parse", "origin/locked"])
+    );
+    assert_eq!(
+        real_git(&path, &["rev-parse", "--abbrev-ref", "locked@{upstream}"]),
+        "origin/locked"
+    );
+    // The branch the checkout was on keeps its commit.
+    assert_eq!(real_git(&path, &["show", "gone:feature.txt"]), "feature");
+
+    // A rename in the worktree, of a path added with intent, is reported once.
+    real_git(&path, &["mv", "README.md", "OTHER.md"]);
+    real_git(&path, &["commit", "--quiet", "-m", "Rename."]);
+    real_git(&path, &["reset", "--quiet", "--soft", "HEAD~1"]);
+    real_git(&path, &["restore", "--quiet", "--staged", "."]);
+    real_git(&path, &["add", "--intent-to-add", "OTHER.md"]);
+    downstream.branch = "main".to_owned();
+    let error = checkout(&context, &downstream)
+        .expect_err("a rename should stop the move")
+        .to_string();
+    assert!(
+        error.contains("changes the task did not make: R \"OTHER.md\";"),
+        "{error}"
     );
 }
