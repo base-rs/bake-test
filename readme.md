@@ -4,7 +4,7 @@ Reusable Bake tasks for running Rust tests and testing downstream repositories a
 
 ## Motivation
 
-Rust provides a good test runner through Cargo, but it does not provide a shared way to prepare project resources or exercise selected downstream crates. This package gives Rust projects a consistent `bake test`, `bake test:coverage`, and `bake test:external` interface while keeping Cargo and cargo-llvm-cov as the test runners.
+Rust provides a good test runner through Cargo, but it does not provide a shared way to prepare project resources or exercise selected downstream crates. This package gives Rust projects a consistent `bake test`, `bake test:coverage`, `bake test:external`, and `bake test:coverage:consumers` interface while keeping Cargo and cargo-llvm-cov as the test runners.
 
 ## Usage
 
@@ -24,6 +24,7 @@ Then run the workspace tests:
 cargo bake test
 cargo bake test:coverage
 cargo bake test:external
+cargo bake test:coverage:consumers
 ```
 
 The coverage task runs documentation tests unless the selected packages have no library to test, and requires 100% measured source-region coverage for the selected workspace test configuration. Regions inside `unreachable!()` calls are excluded automatically. It reports uncovered source locations when the gate fails. Install `cargo-llvm-cov` first; see the [Rust Testing guide](context/testing.md) for feature selection and architecture notes. Use `--package name` to limit a workspace run to one package.
@@ -47,6 +48,8 @@ branch = "main"
 ```
 
 `cargo bake test:external --name NAME` tests only the repository with that checkout name: its `name` in the metadata, or else the last segment of its repository URL. `cargo bake test:external:list` prints the checkout names as a JSON array on one line, so that CI can test each repository in a job of its own.
+
+`test:coverage:consumers` runs this workspace's tests and the downstream repositories' under cargo-llvm-cov, in parallel, and reports the code this workspace's tests cover but no downstream repository's tests reach. It reports and does not gate; see [Consumer coverage](context/testing.md#consumer-coverage).
 
 See the [Rust Testing guide](context/testing.md) for the `test:before` hook, checkout reuse, Cargo patching, and canonical GitHub Actions workflows.
 

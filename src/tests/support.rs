@@ -53,7 +53,14 @@ impl Environment {
             "CARGO",
             "PATH",
             "TMPDIR",
+            "CARGO_TARGET_DIR",
+            "CARGO_BUILD_BUILD_DIR",
+            "CARGO_LLVM_COV_TARGET_DIR",
+            "CARGO_LLVM_COV_BUILD_DIR",
+            "LLVM_PROFILE_FILE",
             "BAKE_TEST_CARGO_LOG",
+            "BAKE_TEST_TARGET_LOG",
+            "BAKE_TEST_FIXTURES",
             "BAKE_TEST_COVERAGE_REPORT",
             "BAKE_TEST_FAIL_ON",
             "BAKE_TEST_METADATA_EXIT",
@@ -119,9 +126,19 @@ pub fn install_fake_cargo(directory: &Path) -> PathBuf {
         &executable,
         r##"#!/bin/sh
 printf '%s\n' "$*" >> "$BAKE_TEST_CARGO_LOG"
+# Fixtures for the directory Cargo runs in, by its name, override the defaults.
+fixtures="${BAKE_TEST_FIXTURES:-/nonexistent}/${PWD##*/}"
 if [ "$1" = "metadata" ]; then
-	if [ "$4" = "--no-deps" ]; then
+	if [ -f "$fixtures/fail" ]; then
+		echo "fake metadata failure in ${PWD##*/}" >&2
+		exit 7
+	fi
+	if [ "$4" = "--no-deps" ] && [ -f "$fixtures/metadata.json" ]; then
+		cat "$fixtures/metadata.json"
+	elif [ "$4" = "--no-deps" ]; then
 		cat "$BAKE_TEST_WORKSPACE_METADATA"
+	elif [ -f "$fixtures/full-metadata.json" ]; then
+		cat "$fixtures/full-metadata.json"
 	else
 		cat "$BAKE_TEST_DOWNSTREAM_METADATA"
 	fi
@@ -132,10 +149,24 @@ if [ -n "$BAKE_TEST_FAIL_ON" ] && [ "$1" = "$BAKE_TEST_FAIL_ON" ]; then
 	exit 7
 fi
 if [ "$1" = "llvm-cov" ]; then
+	if [ -n "$BAKE_TEST_TARGET_LOG" ]; then
+		printf '%s %s %s %s\n' "${PWD##*/}" "${CARGO_TARGET_DIR:-none}" "${CARGO_BUILD_BUILD_DIR:-none}" "${CARGO_LLVM_COV_TARGET_DIR:-none}" >> "$BAKE_TEST_TARGET_LOG"
+	fi
+	if [ -f "$fixtures/fail" ]; then
+		echo "fake llvm-cov failure in ${PWD##*/}"
+		exit 13
+	fi
+	if [ -f "$fixtures/no-report" ]; then
+		exit 0
+	fi
+	report="$BAKE_TEST_COVERAGE_REPORT"
+	if [ -f "$fixtures/coverage.json" ]; then
+		report="$fixtures/coverage.json"
+	fi
 	shift
 	while [ "$#" -gt 1 ]; do
 		if [ "$1" = "--output-path" ]; then
-			cp "$BAKE_TEST_COVERAGE_REPORT" "$2"
+			cp "$report" "$2"
 			exit $?
 		fi
 		shift

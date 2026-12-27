@@ -64,18 +64,19 @@ impl Drop for CoverageReport {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct Position {
-    line: usize,
-    column: usize,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct Position {
+    pub line: usize,
+    pub column: usize,
 }
 
+/// A code or expansion region of a coverage report, by its source span, which identifies it across function instantiations and reports.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct SourceRegion {
-    path: PathBuf,
-    start: Position,
-    end: Position,
-    kind: usize,
+pub(crate) struct SourceRegion {
+    pub path: PathBuf,
+    pub start: Position,
+    pub end: Position,
+    pub kind: usize,
 }
 
 /// The unfiltered size of a file excluded from the coverage gate.
@@ -194,14 +195,14 @@ impl Summary {
 }
 
 #[derive(Debug)]
-struct SourceFile {
+pub(crate) struct SourceFile {
     text: String,
     line_starts: Vec<usize>,
     unreachable_macros: Vec<Range<usize>>,
 }
 
 impl SourceFile {
-    fn read(path: &Path) -> Result<Self> {
+    pub(crate) fn read(path: &Path) -> Result<Self> {
         let text = fs::read_to_string(path).map_err(|error| {
             Error::new(format!(
                 "failed to read covered source file {}: {error}",
@@ -256,7 +257,7 @@ impl SourceFile {
         Ok(offset)
     }
 
-    fn span(&self, region: &SourceRegion) -> Result<Range<usize>> {
+    pub(crate) fn span(&self, region: &SourceRegion) -> Result<Range<usize>> {
         let start = self.offset(region.start)?;
         let end = self.offset(region.end)?;
         if end < start {
@@ -271,7 +272,7 @@ impl SourceFile {
         Ok(start..end)
     }
 
-    fn is_unreachable(&self, span: &Range<usize>) -> bool {
+    pub(crate) fn is_unreachable(&self, span: &Range<usize>) -> bool {
         self.unreachable_macros
             .iter()
             .any(|macro_span| span.start >= macro_span.start && span.end <= macro_span.end)
@@ -418,7 +419,7 @@ fn summarize(report: &str, source_root: &Path, exclusions: &[Exclusion]) -> Resu
     Ok(summary)
 }
 
-fn compare_regions(left: &SourceRegion, right: &SourceRegion) -> std::cmp::Ordering {
+pub(crate) fn compare_regions(left: &SourceRegion, right: &SourceRegion) -> std::cmp::Ordering {
     left.path
         .cmp(&right.path)
         .then_with(|| left.start.line.cmp(&right.start.line))

@@ -10,7 +10,7 @@ cargo bake --regenerate
 
 In `bake/Cargo.toml`, prefix the requirement `cargo add` writes with `>=`, an open-ended minimum, so that the task package and the task libraries it links keep resolving to one copy of each. Projects that depend on `base-project` already link `bake-test` through it and do not need to add it.
 
-The package registers `test`, `test:coverage`, `test:external`, and `test:external:list` tasks. `test` runs `cargo test --workspace --locked`; `test:external` runs Cargo tests in the selected downstream repositories without `--locked`, because the lockfiles need to resolve local path patches, and `test:external:list` lists those repositories.
+The package registers `test`, `test:coverage`, `test:external`, `test:external:list`, and `test:coverage:consumers` tasks. `test` runs `cargo test --workspace --locked`; `test:external` runs Cargo tests in the selected downstream repositories without `--locked`, because the lockfiles need to resolve local path patches, and `test:external:list` lists those repositories; `test:coverage:consumers` reports which of this workspace's code its own tests cover but no downstream repository's tests reach.
 
 ## Coverage
 
@@ -89,7 +89,7 @@ The coverage task runs documentation tests but does not include them in the cove
 
 ## Before-test hook
 
-The `test`, `test:coverage`, and `test:external` tasks call the optional project task `test:before` once before running tests. Use it for resources that need to be prepared for either local or downstream tests, such as downloading fixtures or generating assets:
+The `test`, `test:coverage`, `test:external`, and `test:coverage:consumers` tasks call the optional project task `test:before` once before running tests. Use it for resources that need to be prepared for either local or downstream tests, such as downloading fixtures or generating assets:
 
 ```rust,ignore
 #[bake::task(name = "test:before")]
@@ -103,7 +103,7 @@ fn before_test(context: &mut bake::Context) -> bake::Result<()> {
 }
 ```
 
-The hook is optional. If it is not registered, the test tasks continue without calling it. External checkout and patch preparation happens before the hook; the hook runs once before Cargo tests begin. If no downstream repositories are configured, `test:external` returns a message without running the hook.
+The hook is optional. If it is not registered, the test tasks continue without calling it. External checkout and patch preparation happens before the hook; the hook runs once before Cargo tests begin. If no downstream repositories are configured, `test:external` and `test:coverage:consumers` return a message without running the hook.
 
 ## External repositories
 
@@ -115,7 +115,7 @@ repository = "https://github.com/socketry/downstream-project"
 branch = "main"
 ```
 
-For a single-package project, use `[[package.metadata.bake.test.external]]`. `branch` defaults to `main`. Each repository has a checkout name: the last segment of its repository URL, such as `downstream-project`, or the `name` you set, such as `name = "checkout-name"`, to choose the local checkout directory or avoid a name collision. Names may contain only letters, numbers, dots, underscores, and hyphens, cannot start with a hyphen, and must be distinct. If the list is empty or absent, `test:external` reports that no downstream repositories are configured.
+For a single-package project, use `[[package.metadata.bake.test.external]]`. An entry accepts `repository`, `branch`, `name`, `patch`, `coverage`, and `arguments`, and the tasks reject any other key, so that a mistyped one fails rather than being ignored. `branch` defaults to `main`. Each repository has a checkout name: the last segment of its repository URL, such as `downstream-project`, or the `name` you set, such as `name = "checkout-name"`, to choose the local checkout directory or avoid a name collision. Names may contain only letters, numbers, dots, underscores, and hyphens, cannot start with a hyphen, and must be distinct. If the list is empty or absent, `test:external` reports that no downstream repositories are configured.
 
 `test:external` tests every configured repository in turn. `--name NAME` tests only the repository with that checkout name, and fails, listing the configured names, when no repository has it. `test:external:list` prints the checkout names, sorted, as a JSON array on one line, such as `["downstream-project"]`, or `[]` when none are configured; nothing else is written to stdout, so CI can expand a matrix from it, as the canonical workflow below does. End the command with `:: output:json` for the same array indented.
 
@@ -124,6 +124,59 @@ The task clones each repository into `external/<name>/` on first use. It keeps e
 The task adds this workspace's crates.io-publishable packages to the cloned repository's `[patch.crates-io]` table, using relative paths back to the local workspace. Existing unrelated manifest content is preserved, and the same patches are not inserted a second time. If a conflicting patch already exists, the task stops and asks you to resolve that entry. The patch remains in the checkout so you can enter it and run `cargo test --workspace` manually to investigate a failure. Add `/external/` to the consumer repository's `.gitignore`, as this repository does.
 
 Cargo still checks the downstream dependency's version requirement. If the local workspace version does not satisfy it, update that requirement in the checkout before rerunning external tests. The task checks Cargo's resolved dependency graph and stops if a downstream dependency silently resolves to the registry version instead of the local patch.
+
+### Downstream repositories that depend on each other
+
+When one downstream repository depends on another configured one, name the other's checkout in `patch`, so that both resolve to the checkouts and to this workspace rather than one to the registry:
+
+```toml
+[[workspace.metadata.bake.test.external]]
+repository = "https://github.com/socketry/downstream-runtime"
+
+[[workspace.metadata.bake.test.external]]
+repository = "https://github.com/socketry/downstream-application"
+patch = ["downstream-runtime"]
+```
+
+The task checks out the named repositories too, and those they name in turn, and patches the repository with all of their crates.io-publishable packages as well as this workspace's. Every name must be the checkout name of another configured repository, named once, and no two of the patched packages may share a name. A repository reached through `patch` is not patched itself unless it is also tested: Cargo applies a workspace's patches only where it is the root, so the tested repository's table covers its whole graph. The table never includes the tested repository's own packages, so if a repository it patches in depends on them from crates.io, the graph holds that registry copy beside the local one. `test:external --name` checks out the repositories the selected one names in `patch` as well, so a repository tested in a job of its own still resolves them, and `test:external:list` lists every configured repository, including those with `coverage = false`.
+
+## Consumer coverage
+
+`test:coverage` shows which code this workspace's tests run. `test:coverage:consumers` shows which of that code the configured downstream repositories', the consumers', tests also run, and so which code only this workspace's own tests reach: interface nothing downstream uses yet, branches only an unusual caller takes, or code no caller needs any more. It reports and does not gate; deciding what to do with each item is a review, not a check.
+
+```sh
+cargo bake test:coverage:consumers
+cargo bake test:coverage:consumers --jobs 2
+cargo bake test:coverage:consumers :: output:json
+```
+
+The task checks out and patches the downstream repositories as `test:external` does, calls `test:before`, then runs this workspace's tests under `cargo llvm-cov --workspace --locked --all-targets --all-features` and each consumer's under `cargo llvm-cov --no-rustc-wrapper --dep-coverage <this workspace's packages>`, so that this workspace's code is instrumented wherever a consumer's build contains it, including generic and inline code instantiated in another crate. It requires cargo-llvm-cov 0.7.0 or newer. cargo-llvm-cov warns on every consumer run that `--dep-coverage may not work together with --no-rustc-wrapper`; the combination works, and the warning is only in the consumer's log.
+
+The runs go in parallel, at most `--jobs` at once, by default the number of CPUs; each consumer builds in its own target directory, under `<target>/consumer-coverage/consumers/<name>/target/`, beside its JSON reports and a `cargo.log` of its output. The task sets each consumer's `CARGO_TARGET_DIR` and Cargo build directory, `CARGO_BUILD_BUILD_DIR`, which cargo-llvm-cov supports from 0.6.20, and clears `CARGO_LLVM_COV_TARGET_DIR`, `CARGO_LLVM_COV_BUILD_DIR`, and `LLVM_PROFILE_FILE` for it, since runs sharing a directory remove each other's profiles. Every run is a full instrumented build and test run, and parallel builds each use every CPU, so the default trades memory and disk, about a full target directory for each consumer, for time; downstream test suites that use fixed ports or paths can also collide when they run at once. Use `--jobs 1` to run one at a time. A consumer whose tests reach some of this workspace's code only through a race, such as a drop on another thread, reaches it in some runs and not others, so the counts and items can change between runs of the same commits; compare two runs before reading much into a single item. The first build of each consumer takes as long as building it from scratch, and its target directory is kept for the next run. The directories of repositories no longer measured, removed, renamed, or set to `coverage = false`, are kept too, with their old reports; remove them by hand. A run that fails fails the task, naming its log and repeating its last lines, once every other consumer has finished; a consumer's later runs are skipped after one of its runs fails.
+
+The comparison is by source region, among the files this workspace's own report measures, with `test:coverage`'s rules: regions inside `unreachable!()` and files in `[[package.metadata.bake.test.coverage.exclude]]` are left out, and a region counts as reached when any instantiation of it runs. The report lists:
+
+- the regions any consumer's build contains that this workspace's tests cover but no consumer's tests reach, by item: a function with its closures and the generic arguments of its type and itself folded in, at its source file and first line, with `all N regions` or the spans of those that are unreached;
+- those that consumers' builds contain but no run covers at all, neither this workspace's tests nor a consumer's;
+- how many regions consumers reach that this workspace's own tests do not cover;
+- the code that no consumer's build contains, such as tests, `#[cfg(test)]` code, and code behind features no consumer enables, as whole files and as items in other files;
+- for each consumer, how many regions its build contains and how many its tests reach.
+
+An item keeps its trait's arguments, as in `<Buffer as From<&str>>::from`, since they usually tell distinct impls apart; for a generic impl, such as `PartialEq<[u8; N]>`, the item is named after its shortest instantiation in this workspace's own build, or, for a region only consumers build, in theirs, which for a library macro can be a consumer's function. `:: output:json` gives the same report as data. Documentation tests are not counted, as in `test:coverage`.
+
+Each consumer runs `--workspace --all-targets --all-features` unless its entry sets `arguments`, the Cargo arguments of one run, or a list of them for several runs whose regions are combined; an empty run, `[]` in a list, runs cargo-llvm-cov's own default selection. Arguments after a `--` go to the test binaries, and the task's own flags go before it. The task sets the report options itself and needs every run to test and write a full JSON report, so before a `--` it accepts only the options that select what is built and tested: `--workspace`, `-p`/`--package`, `--exclude`, `--lib`, `--bins`, `--bin`, `--tests`, `--test`, `--examples`, `--example`, `--benches`, `--bench`, `--all-targets`, `-F`/`--features`, `--all-features`, `--no-default-features`, `-r`/`--release`, `--profile`, `--locked`, `--frozen`, `--offline`, and `--exclude-from-test`; `--exclude` and `--exclude-from-test` need `--workspace` in the same run, as cargo-llvm-cov requires, and `--workspace` is accepted only under that name, not as its deprecated alias `--all`. An option's value goes in the next argument or, for a long option, after `=`; either way it must not be empty or start with `-` or `@`, since cargo-llvm-cov 0.9.2 reads an `@file` argument as a file of further arguments. The task refuses any other argument before the `--`, naming it, including cargo-llvm-cov subcommands such as `nextest` or `report` and options that later versions of cargo-llvm-cov add. A test-name filter goes after the `--`, where the test binaries read it. Test-binary options that list the tests, run benchmarks, or run only ignored tests, such as `--list`, `--bench`, or `--ignored`, make the consumer's run reach nothing. A `-p`/`--package` must name a member of the consumer's own workspace by its bare name, or give a pattern: Cargo also tests a package outside the workspace, such as one of this workspace's, one patched in from another checkout, or another dependency, and that package's own tests would count as the consumer's. The task refuses such a run after checking the consumers out and before `test:before`, and refuses a qualified specification, such as `app@0.5`, which can name a non-member that shares a member's name, when it reads the metadata. A pattern matches only workspace members, and Cargo refuses a bare name that matches two packages, so the task lets patterns and members' bare names through; a pattern needs cargo-llvm-cov 0.8.0 or newer, since 0.7 could leave the packages it selects out of the run. `--target` is refused too: with `--no-rustc-wrapper`, which the task sets, cargo-llvm-cov builds proc-macros and build scripts without coverage when a target is given, so a consumer whose Cargo configuration sets `build.target` does not measure this workspace's proc-macros either, and the report lists them as not built. Build scripts are not compared at all, since neither run's report includes them. Set `coverage = false` to leave a repository out of the task while `test:external` still tests it; the report names the repositories left out:
+
+```toml
+[[workspace.metadata.bake.test.external]]
+repository = "https://github.com/socketry/downstream-application"
+arguments = [["--workspace", "--all-targets"], ["--package", "client", "--no-default-features"]]
+
+[[workspace.metadata.bake.test.external]]
+repository = "https://github.com/socketry/downstream-benchmarks"
+coverage = false
+```
+
+An item a consumer's tests do not reach may still be used: by a consumer that is not configured, by code a consumer's tests do not run, or by a test that is not a target of the consumer's runs. Treat the list as a set of questions, and check each item before removing or changing it.
 
 ## Canonical GitHub workflows
 
@@ -320,6 +373,6 @@ jobs:
 
 Require `external-result`, not the `test` jobs, in the main-branch ruleset: the matrix jobs are named after the repositories, so their check names change with the metadata list, and a skipped job counts as passing. The aggregate runs even when a prerequisite fails or the run is cancelled. Its one step fails, and with it the job, unless `list` succeeded and either found no repositories or every `test` job succeeded, so a `test` job skipped for any other reason, such as a cancelled run, fails it too. Checkout names contain only letters, numbers, dots, underscores, and hyphens, and do not start with a hyphen, so they are safe in the JSON output and on the command line.
 
-Each `test` job checks out, patches, and tests one repository, so its test step has the default 5-minute timeout. Raise it to 10 if the slowest repository's recent duration leaves too little margin under 5.
+Each `test` job checks out, patches, and tests one repository, so its test step has the default 5-minute timeout. A repository with `patch` also checks out and builds the repositories it patches in, which is one reason to raise it. Raise it to 10 if the slowest repository's recent duration leaves too little margin under 5.
 
 The external task creates fresh checkouts in the workflow's temporary runner and applies the local patches before testing. Remove this workflow, and `external-result` from the ruleset, when the metadata list becomes empty.

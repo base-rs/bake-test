@@ -2,8 +2,8 @@
 // Copyright, 2026, by Samuel Williams.
 
 use super::{
-    can_skip_documentation_tests, parse_workspace, publishable_to_crates_io,
-    read_external_repositories, read_workspace, required_string,
+    can_skip_documentation_tests, parse_packages, parse_workspace, publishable_to_crates_io,
+    read_external_repositories, read_workspace, required_string, target_directory,
 };
 use crate::test_support::{Environment, TemporaryDirectory};
 use bake::Registry;
@@ -461,4 +461,293 @@ fn preserves_supported_clone_urls_and_requires_nonempty_strings() {
     }
 
     assert!(required_string(&json!({"name": ""}), "name", "entry").is_err());
+}
+
+fn external(entries: Value) -> Value {
+    json!({"metadata": {"bake": {"test": {"external": entries}}}})
+}
+
+#[test]
+fn reads_consumer_coverage_settings_of_external_repositories() {
+    let metadata = external(json!([
+        {"repository": "socketry/plain"},
+        {"repository": "socketry/one-run", "arguments": ["--package", "client"], "patch": ["plain"]},
+        {
+            "repository": "socketry/runs",
+            "arguments": [["--workspace"], [], ["--no-default-features"]],
+            "patch": ["plain", "one-run"],
+            "coverage": true
+        },
+        {"repository": "socketry/left-out", "coverage": false}
+    ]));
+    let repositories = read_external_repositories(&metadata, Path::new("."))
+        .expect("valid consumer coverage settings");
+    let names: Vec<_> = repositories
+        .iter()
+        .map(|repository| repository.name.as_str())
+        .collect();
+    assert_eq!(names, ["left-out", "one-run", "plain", "runs"]);
+
+    let [left_out, one_run, plain, runs] = &repositories[..] else {
+        unreachable!("four repositories were configured");
+    };
+    assert!(!left_out.coverage);
+    assert!(plain.coverage && plain.patch.is_empty() && plain.coverage_runs.is_none());
+    assert_eq!(one_run.patch, ["plain"]);
+    assert_eq!(
+        one_run.coverage_runs,
+        Some(vec![vec!["--package".to_owned(), "client".to_owned()]])
+    );
+    assert_eq!(runs.patch, ["plain", "one-run"]);
+    assert_eq!(
+        runs.coverage_runs,
+        Some(vec![
+            vec!["--workspace".to_owned()],
+            vec![],
+            vec!["--no-default-features".to_owned()]
+        ])
+    );
+}
+
+#[test]
+fn accepts_selection_options_and_anything_after_the_test_binaries_separator() {
+    let repositories = read_external_repositories(
+        &external(json!([{"repository": "o/a", "arguments": ["--lib", "--", "--json"]}])),
+        Path::new("."),
+    )
+    .expect("flags after -- go to the test binaries");
+    assert_eq!(
+        repositories[0].coverage_runs,
+        Some(vec![vec![
+            "--lib".to_owned(),
+            "--".to_owned(),
+            "--json".to_owned()
+        ]])
+    );
+
+    // Every allowed option, and values that share a subcommand's or an option's name.
+    let run = [
+        "--workspace",
+        "--all-targets",
+        "--lib",
+        "--bins",
+        "--tests",
+        "--examples",
+        "--benches",
+        "--all-features",
+        "--no-default-features",
+        "-r",
+        "--release",
+        "--locked",
+        "--frozen",
+        "--offline",
+        "-p",
+        "client",
+        "-p",
+        "app*",
+        "--package=report",
+        "--exclude",
+        "clean",
+        "-F",
+        "a b",
+        "--features=c",
+        "--bin",
+        "server",
+        "--test",
+        "show-env",
+        "--example=demo",
+        "--bench",
+        "speed",
+        "--profile",
+        "coverage",
+        "--exclude-from-test=bench",
+        "--",
+        "--no-run",
+    ];
+    let repositories = read_external_repositories(
+        &external(json!([{"repository": "o/a", "arguments": &run[..]}])),
+        Path::new("."),
+    )
+    .expect("every allowed option");
+    assert_eq!(
+        repositories[0].coverage_runs,
+        Some(vec![
+            run.iter().map(|argument| (*argument).to_owned()).collect()
+        ])
+    );
+}
+
+#[test]
+fn rejects_invalid_consumer_coverage_settings() {
+    let invalid = [
+        (
+            json!([{"repository": "o/a", "patch": "b"}]),
+            "patch must be an array of checkout names",
+        ),
+        (
+            json!([{"repository": "o/a", "patch": [1]}]),
+            "patch must be an array of checkout names",
+        ),
+        (
+            json!([{"repository": "o/a", "patch": ["a"]}]),
+            "names itself in patch",
+        ),
+        (
+            json!([{"repository": "o/a", "patch": ["b", "b"]}, {"repository": "o/b"}]),
+            "names \"b\" in patch more than once",
+        ),
+        (
+            json!([{"repository": "o/a", "patch": ["missing"]}, {"repository": "o/b"}]),
+            "not the checkout name of a configured external repository",
+        ),
+        (
+            json!([{"repository": "o/a", "coverage": "no"}]),
+            "coverage must be a boolean",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": "--workspace"}]),
+            "arguments must be a nonempty array",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": []}]),
+            "arguments must be a nonempty array",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--workspace", ["--all-features"]]}]),
+            "arguments must be a nonempty array",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": [["--workspace", 1]]}]),
+            "arguments must be a nonempty array",
+        ),
+        (
+            json!([{"repository": "o/a", "patches": ["b"]}]),
+            "Cargo metadata external test entry for \"o/a\" has unknown key \"patches\"; expected repository, branch, name, patch, coverage, arguments",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--workspace", "--no-run"]}]),
+            "arguments cannot include \"--no-run\": before a `--`, test:coverage:consumers accepts only the options that select what is built and tested, the flags --workspace, --all-targets,",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": [["--lib"], ["--output-path=x.json"]]}]),
+            "arguments cannot include \"--output-path\":",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--fail-under-regions=90"]}]),
+            "arguments cannot include \"--fail-under-regions\":",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": [["--lib"], ["report"]]}]),
+            "arguments cannot include \"report\":",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--release", "show-env"]}]),
+            "arguments cannot include \"show-env\":",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["nextest", "--lib"]}]),
+            "arguments cannot include \"nextest\":",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["-pclient"]}]),
+            "arguments cannot include \"-pclient\":",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--target-dir", "shared"]}]),
+            "arguments cannot include \"--target-dir\":",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--lib", "--package"]}]),
+            "Cargo metadata external test entry \"a\": arguments leave \"--package\" without a value; give it one, not empty and not starting with `-` or `@`, in the next argument before any `--` or after `=`",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--package", "--", "client"]}]),
+            "arguments leave \"--package\" without a value",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["-p", "--no-run"]}]),
+            "arguments leave \"-p\" without a value",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--lib=yes"]}]),
+            "arguments give \"--lib\" a value, but it takes none",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--package="]}]),
+            "Cargo metadata external test entry \"a\": arguments leave \"--package\" without a value",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["-p", ""]}]),
+            "arguments leave \"-p\" without a value",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--features=-x"]}]),
+            "arguments leave \"--features\" without a value",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--profile", "@arguments"]}]),
+            "arguments leave \"--profile\" without a value",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": [["--lib"], ["-p", "app@0.5"]]}]),
+            "Cargo metadata external test entry \"a\": arguments select the package \"app@0.5\" by a qualified specification, which can name a package outside the consumer's workspace that shares a member's name; select it by its bare name",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--package=registry+https://github.com/rust-lang/crates.io-index#app"]}]),
+            "arguments select the package \"registry+https://github.com/rust-lang/crates.io-index#app\" by a qualified specification",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["-p", "app@0.*"]}]),
+            "arguments select the package \"app@0.*\" by a qualified specification",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--package", "app:0.5"]}]),
+            "arguments select the package \"app:0.5\" by a qualified specification",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": [""]}]),
+            "arguments cannot include \"\":",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--target", "x86_64-unknown-linux-gnu"]}]),
+            "arguments cannot include \"--target\":",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": [["--workspace", "--exclude", "x"], ["--exclude=x", "--exclude-from-test", "y"]]}]),
+            "arguments use \"--exclude\", which requires --workspace",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--lib", "--exclude-from-test=y"]}]),
+            "arguments use \"--exclude-from-test\", which requires --workspace",
+        ),
+    ];
+    for (entries, expected) in invalid {
+        let error = read_external_repositories(&external(entries), Path::new("."))
+            .expect_err("invalid consumer coverage settings should fail");
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn reads_packages_and_the_target_directory_from_metadata() {
+    let metadata = valid_workspace(Path::new("/workspace"));
+    let names: Vec<_> = parse_packages(&metadata)
+        .expect("valid workspace packages")
+        .into_iter()
+        .map(|package| package.name)
+        .collect();
+    assert_eq!(names, ["allowed", "alpha", "zeta"]);
+    assert!(parse_packages(&json!({})).is_err());
+
+    assert_eq!(
+        target_directory(&json!({"target_directory": "/workspace/target"}))
+            .expect("metadata with a target directory"),
+        PathBuf::from("/workspace/target")
+    );
+    assert!(
+        target_directory(&json!({}))
+            .expect_err("metadata without a target directory should fail")
+            .to_string()
+            .contains("did not contain a target directory")
+    );
 }

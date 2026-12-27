@@ -20,6 +20,12 @@ pub(crate) struct ExternalRepository {
     pub repository: String,
     pub branch: String,
     pub name: String,
+    /// The checkout names of other configured repositories whose crates.io-publishable packages this checkout is also patched with, as a consumer that depends on one of them needs.
+    pub patch: Vec<String>,
+    /// Whether `test:coverage:consumers` measures this repository's tests.
+    pub coverage: bool,
+    /// The Cargo arguments of each of the repository's `test:coverage:consumers` runs, or `None` for the task's default.
+    pub coverage_runs: Option<Vec<Vec<String>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -30,6 +36,15 @@ pub(crate) struct Workspace {
 
 pub(crate) fn read_workspace(context: &Context) -> Result<Workspace> {
     parse_workspace(&read_metadata(context)?)
+}
+
+/// The directory Cargo builds the workspace in, from its metadata, which accounts for `CARGO_TARGET_DIR` and the `build.target-dir` setting.
+pub(crate) fn target_directory(metadata: &Value) -> Result<PathBuf> {
+    metadata
+        .get("target_directory")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .ok_or_else(|| Error::new("Cargo metadata did not contain a target directory"))
 }
 
 /// Reads the current workspace's Cargo metadata without dependencies.
@@ -66,12 +81,23 @@ fn has_documentable_library(package: &Value) -> bool {
         .any(|kind| matches!(kind.as_str(), Some("lib" | "rlib" | "proc-macro")))
 }
 
-fn parse_workspace(metadata: &Value) -> Result<Workspace> {
+pub(crate) fn parse_workspace(metadata: &Value) -> Result<Workspace> {
     let root = metadata
         .get("workspace_root")
         .and_then(Value::as_str)
         .map(PathBuf::from)
         .ok_or_else(|| Error::new("Cargo metadata did not contain a workspace root"))?;
+    let packages = parse_packages(metadata)?;
+    let external_repositories = read_external_repositories(metadata, &root)?;
+
+    Ok(Workspace {
+        packages,
+        external_repositories,
+    })
+}
+
+/// The crates.io-publishable workspace members in a workspace's metadata, sorted by name.
+pub(crate) fn parse_packages(metadata: &Value) -> Result<Vec<Package>> {
     let workspace_members = metadata
         .get("workspace_members")
         .and_then(Value::as_array)
@@ -118,12 +144,7 @@ fn parse_workspace(metadata: &Value) -> Result<Workspace> {
         }
     }
 
-    let external_repositories = read_external_repositories(metadata, &root)?;
-
-    Ok(Workspace {
-        packages,
-        external_repositories,
-    })
+    Ok(packages)
 }
 
 pub(crate) fn read_external_repositories(
@@ -146,6 +167,21 @@ pub(crate) fn read_external_repositories(
 
     let mut repositories = Vec::with_capacity(entries.len());
     for entry in entries {
+        if let Some(key) = entry.as_object().and_then(|table| {
+            table
+                .keys()
+                .find(|key| !EXTERNAL_KEYS.contains(&key.as_str()))
+        }) {
+            let entry = entry
+                .get("repository")
+                .and_then(Value::as_str)
+                .map(|repository| format!(" for {repository:?}"))
+                .unwrap_or_default();
+            return Err(Error::new(format!(
+                "Cargo metadata external test entry{entry} has unknown key {key:?}; expected {}",
+                EXTERNAL_KEYS.join(", ")
+            )));
+        }
         let repository = required_string(entry, "repository", "external test entry")?;
         let branch = entry
             .get("branch")
@@ -170,10 +206,16 @@ pub(crate) fn read_external_repositories(
             .unwrap_or(derived_name);
         validate_checkout_name(&name)?;
 
+        let coverage_runs = read_coverage_runs(entry, &name)?;
+        let patch = read_patch(entry, &name)?;
+        let coverage = read_coverage(entry, &name)?;
         repositories.push(ExternalRepository {
             repository: clone_url(&repository)?,
             branch,
             name,
+            patch,
+            coverage,
+            coverage_runs,
         });
     }
 
@@ -186,8 +228,209 @@ pub(crate) fn read_external_repositories(
             )));
         }
     }
+    for repository in &repositories {
+        for name in &repository.patch {
+            if *name == repository.name {
+                return Err(Error::new(format!(
+                    "external repository {:?} names itself in patch; list the other checkouts it depends on",
+                    repository.name
+                )));
+            }
+            if repository
+                .patch
+                .iter()
+                .filter(|other| *other == name)
+                .count()
+                > 1
+            {
+                return Err(Error::new(format!(
+                    "external repository {:?} names {name:?} in patch more than once",
+                    repository.name
+                )));
+            }
+            if !repositories.iter().any(|other| other.name == *name) {
+                return Err(Error::new(format!(
+                    "external repository {:?} names {name:?} in patch, which is not the checkout name of a configured external repository",
+                    repository.name
+                )));
+            }
+        }
+    }
 
     Ok(repositories)
+}
+
+fn read_patch(entry: &Value, name: &str) -> Result<Vec<String>> {
+    let Some(patch) = entry.get("patch") else {
+        return Ok(Vec::new());
+    };
+    patch
+        .as_array()
+        .and_then(|names| strings(names))
+        .ok_or_else(|| {
+            Error::new(format!(
+                "Cargo metadata external test entry {name:?}: patch must be an array of checkout names"
+            ))
+        })
+}
+
+fn read_coverage(entry: &Value, name: &str) -> Result<bool> {
+    let Some(coverage) = entry.get("coverage") else {
+        return Ok(true);
+    };
+    coverage.as_bool().ok_or_else(|| {
+        Error::new(format!(
+            "Cargo metadata external test entry {name:?}: coverage must be a boolean"
+        ))
+    })
+}
+
+/// The keys of an external entry, which rejects others so that a mistyped key, such as `patches`, fails rather than being ignored.
+const EXTERNAL_KEYS: [&str; 6] = [
+    "repository",
+    "branch",
+    "name",
+    "patch",
+    "coverage",
+    "arguments",
+];
+
+/// The cargo-llvm-cov flags a consumer's run may set before a `--`, which select what is built and tested. Every other option is refused, since it could change the report the task reads, gate on coverage, or stop the run from testing, and so are options that later versions of cargo-llvm-cov add.
+const ALLOWED_FLAGS: [&str; 14] = [
+    "--workspace",
+    "--all-targets",
+    "--lib",
+    "--bins",
+    "--tests",
+    "--examples",
+    "--benches",
+    "--all-features",
+    "--no-default-features",
+    "-r",
+    "--release",
+    "--locked",
+    "--frozen",
+    "--offline",
+];
+
+/// The options a consumer's run may set before a `--` that take a value, as the next argument or, for a long option, after `=`. `--target` is left out: with `--no-rustc-wrapper`, which the task sets, it builds proc-macros and build scripts without coverage.
+const ALLOWED_VALUE_OPTIONS: [&str; 11] = [
+    "-p",
+    "--package",
+    "--exclude",
+    "--exclude-from-test",
+    "-F",
+    "--features",
+    "--bin",
+    "--test",
+    "--example",
+    "--bench",
+    "--profile",
+];
+
+/// The characters that make a `-p`/`--package` value a pattern, which Cargo matches only against workspace members.
+pub(crate) const PACKAGE_PATTERN: [char; 4] = ['*', '?', '[', ']'];
+
+/// The allowed options that cargo-llvm-cov accepts only with `--workspace`.
+const WORKSPACE_OPTIONS: [&str; 2] = ["--exclude", "--exclude-from-test"];
+
+/// One run for an array of strings, and one run for each array in an array of arrays of strings, each made only of the allowed options before a `--`.
+fn read_coverage_runs(entry: &Value, name: &str) -> Result<Option<Vec<Vec<String>>>> {
+    let runs = read_coverage_arguments(entry, name)?;
+    let error = |message: String| {
+        Error::new(format!(
+            "Cargo metadata external test entry {name:?}: arguments {message}"
+        ))
+    };
+    for run in runs.iter().flatten() {
+        let mut workspace = false;
+        let mut needs_workspace = None;
+        let mut options = run.iter().take_while(|argument| *argument != "--");
+        while let Some(argument) = options.next() {
+            let (option, value) = match argument.split_once('=') {
+                Some((option, value)) if option.starts_with("--") => {
+                    if ALLOWED_FLAGS.contains(&option) {
+                        return Err(error(format!("give {option:?} a value, but it takes none")));
+                    }
+                    if !ALLOWED_VALUE_OPTIONS.contains(&option) {
+                        return Err(refused(&error, option));
+                    }
+                    (option, Some(value))
+                }
+                _ if ALLOWED_FLAGS.contains(&argument.as_str()) => (argument.as_str(), None),
+                _ if ALLOWED_VALUE_OPTIONS.contains(&argument.as_str()) => (
+                    argument.as_str(),
+                    Some(options.next().map_or("", String::as_str)),
+                ),
+                _ => return Err(refused(&error, argument)),
+            };
+            if let Some(value) = value {
+                // cargo-llvm-cov 0.9.2 reads `@file` arguments as files of further arguments, which the allowlist would not see.
+                if value.is_empty() || value.starts_with(['-', '@']) {
+                    return Err(error(format!(
+                        "leave {option:?} without a value; give it one, not empty and not starting with `-` or `@`, in the next argument before any `--` or after `=`"
+                    )));
+                }
+                // A pattern matches only package names, which cannot hold these characters either.
+                if matches!(option, "-p" | "--package") && value.contains(['@', ':', '#', '/']) {
+                    return Err(error(format!(
+                        "select the package {value:?} by a qualified specification, which can name a package outside the consumer's workspace that shares a member's name; select it by its bare name"
+                    )));
+                }
+            }
+            workspace |= option == "--workspace";
+            if WORKSPACE_OPTIONS.contains(&option) {
+                needs_workspace.get_or_insert(option);
+            }
+        }
+        if let Some(option) = needs_workspace.filter(|_| !workspace) {
+            return Err(error(format!("use {option:?}, which requires --workspace")));
+        }
+    }
+    Ok(runs)
+}
+
+/// The error for an argument outside the allowlist, before a `--`.
+fn refused(error: &impl Fn(String) -> Error, argument: &str) -> Error {
+    error(format!(
+        "cannot include {argument:?}: before a `--`, test:coverage:consumers accepts only the options that select what is built and tested, the flags {} and the options with a value {}, and it passes everything after the `--` to the test binaries",
+        ALLOWED_FLAGS.join(", "),
+        ALLOWED_VALUE_OPTIONS.join(", ")
+    ))
+}
+
+fn read_coverage_arguments(entry: &Value, name: &str) -> Result<Option<Vec<Vec<String>>>> {
+    let Some(arguments) = entry.get("arguments") else {
+        return Ok(None);
+    };
+    let invalid = || {
+        Error::new(format!(
+            "Cargo metadata external test entry {name:?}: arguments must be a nonempty array of strings, the Cargo arguments of one coverage run, or of arrays of strings, one for each run",
+        ))
+    };
+    let items = arguments
+        .as_array()
+        .filter(|items| !items.is_empty())
+        .ok_or_else(invalid)?;
+    if let Some(run) = strings(items) {
+        return Ok(Some(vec![run]));
+    }
+    items
+        .iter()
+        .map(|run| {
+            run.as_array()
+                .and_then(|run| strings(run))
+                .ok_or_else(invalid)
+        })
+        .collect::<Result<_>>()
+        .map(Some)
+}
+
+fn strings(items: &[Value]) -> Option<Vec<String>> {
+    items
+        .iter()
+        .map(|item| item.as_str().map(str::to_owned))
+        .collect()
 }
 
 fn root_package_metadata<'a>(metadata: &'a Value, workspace_root: &Path) -> Option<&'a Value> {

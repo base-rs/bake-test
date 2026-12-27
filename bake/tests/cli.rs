@@ -17,6 +17,7 @@ fn executable_lists_discovered_tasks() {
     assert!(output.contains("test:coverage"));
     assert!(output.contains("test:external"));
     assert!(output.contains("test:external:list"));
+    assert!(output.contains("test:coverage:consumers"));
     assert!(output.contains("license:update"));
     assert!(output.contains("readme:update"));
     assert!(output.contains("releases:update"));

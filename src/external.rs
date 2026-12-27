@@ -6,8 +6,8 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::cargo;
-use crate::metadata::{ExternalRepository, Package};
+use crate::metadata::{self, ExternalRepository, Package, Workspace};
+use crate::{cargo, manifest};
 
 /// The repositories to test: the one with the checkout name `name`, or every repository when there is no name.
 pub(crate) fn select(
@@ -38,10 +38,101 @@ pub(crate) fn select(
     Ok(selected)
 }
 
-pub(crate) fn checkout(
+/// A downstream repository's checkout, patched to resolve to the local packages.
+#[derive(Debug)]
+pub(crate) struct Checkout<'a> {
+    pub repository: &'a ExternalRepository,
+    pub path: PathBuf,
+    /// The names of its workspace members, the only packages its runs may select with `-p`.
+    pub members: Vec<String>,
+}
+
+/// Check out `selected`, with the repositories they name in `patch`, and those name, then patch each selected checkout with this workspace's packages and those of every checkout it reaches so, update its lockfile, and check that the patches are selected.
+///
+/// Repositories reached only through `patch` are checked out, to be patched in, but not patched or updated themselves: Cargo applies a workspace's patches only where it is the root, so the selected checkout's table must cover its whole graph.
+pub(crate) fn prepare<'a>(
     context: &bake::Context,
-    repository: &ExternalRepository,
-) -> Result<PathBuf> {
+    workspace: &Workspace,
+    selected: &[&'a ExternalRepository],
+) -> Result<Vec<Checkout<'a>>> {
+    let reached: Vec<Vec<&str>> = selected
+        .iter()
+        .map(|repository| reachable(workspace, repository))
+        .collect();
+    let needed: Vec<&str> = selected
+        .iter()
+        .map(|repository| repository.name.as_str())
+        .chain(reached.iter().flatten().copied())
+        .collect();
+
+    let mut paths = std::collections::HashMap::new();
+    for repository in &workspace.external_repositories {
+        if needed.contains(&repository.name.as_str()) {
+            paths.insert(repository.name.as_str(), checkout(context, repository)?);
+        }
+    }
+
+    let mut checkouts = Vec::with_capacity(selected.len());
+    for (repository, reached) in selected.iter().zip(&reached) {
+        let path = paths[repository.name.as_str()].clone();
+        let mut packages = workspace.packages.clone();
+        for name in reached {
+            for package in metadata::parse_packages(&read_metadata(&paths[name])?)? {
+                if packages.iter().any(|other| other.name == package.name) {
+                    return Err(Error::new(format!(
+                        "external repository {:?} patches in {name:?}, but this workspace or another checkout it patches in also publishes a package named {:?}",
+                        repository.name, package.name
+                    )));
+                }
+                packages.push(package);
+            }
+        }
+        manifest::patch_checkout(&path, &packages)?;
+        cargo::update_in(&path)?;
+        let members = ensure_local_patches_are_selected(&path, &packages)?;
+        checkouts.push(Checkout {
+            repository,
+            path,
+            members,
+        });
+    }
+    Ok(checkouts)
+}
+
+/// The checkout names `repository` reaches through `patch`, directly or through the repositories it names, in the order they are first reached, without itself.
+fn reachable<'a>(workspace: &'a Workspace, repository: &ExternalRepository) -> Vec<&'a str> {
+    let mut reached: Vec<&str> = Vec::new();
+    let mut pending: Vec<&str> = repository.patch.iter().map(String::as_str).collect();
+    pending.reverse();
+    while let Some(name) = pending.pop() {
+        if name == repository.name || reached.contains(&name) {
+            continue;
+        }
+        let configured = configured(workspace, name);
+        reached.push(configured.name.as_str());
+        pending.extend(configured.patch.iter().rev().map(String::as_str));
+    }
+    reached
+}
+
+fn configured<'a>(workspace: &'a Workspace, name: &str) -> &'a ExternalRepository {
+    workspace
+        .external_repositories
+        .iter()
+        .find(|repository| repository.name == name)
+        .expect("patch names a configured repository, as reading the metadata checks")
+}
+
+fn read_metadata(checkout: &Path) -> Result<Value> {
+    serde_json::from_slice(&cargo::metadata_in(checkout, true)?).map_err(|error| {
+        Error::new(format!(
+            "could not parse Cargo metadata of {}: {error}",
+            checkout.display()
+        ))
+    })
+}
+
+fn checkout(context: &bake::Context, repository: &ExternalRepository) -> Result<PathBuf> {
     let external_root = context.root().join("external");
     let destination = external_root.join(&repository.name);
     if destination.exists() {
@@ -114,10 +205,11 @@ fn normalize_repository(repository: &str) -> String {
     }
 }
 
+/// Checks that every dependency on one of `local_packages` in the checkout resolves to the local package, and returns the names of the checkout's workspace members.
 pub(crate) fn ensure_local_patches_are_selected(
     checkout: &Path,
     local_packages: &[Package],
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let bytes = cargo::metadata_in(checkout, false)?;
     let metadata: Value = serde_json::from_slice(&bytes).map_err(|error| {
         Error::new(format!(
@@ -167,16 +259,28 @@ pub(crate) fn ensure_local_patches_are_selected(
                 && package_id != expected_package.package_identifier.as_str()
             {
                 return Err(Error::new(format!(
-                    "downstream dependency {name:?} did not resolve to this workspace's local package {} v{}; update the dependency requirement in {} to accept the local package version",
+                    "downstream dependency {name:?} did not resolve to the local package {} v{} at {}; update the dependency requirement in {} to accept the local package version",
                     expected_package.name,
                     expected_package.version,
+                    expected_package
+                        .manifest_path
+                        .parent()
+                        .unwrap_or(&expected_package.manifest_path)
+                        .display(),
                     checkout.display()
                 )));
             }
         }
     }
 
-    Ok(())
+    // The workspace members' names, which a consumer's runs may select with `-p`.
+    Ok(metadata
+        .get("workspace_members")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|member| package_names.get(member.as_str()?).cloned())
+        .collect())
 }
 
 pub(crate) fn run_cargo(checkout: &Path, arguments: &[String]) -> Result<()> {

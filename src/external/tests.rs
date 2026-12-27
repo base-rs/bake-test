@@ -14,6 +14,9 @@ fn repository(name: &str, url: &str) -> ExternalRepository {
         repository: url.to_owned(),
         branch: "main".to_owned(),
         name: name.to_owned(),
+        patch: Vec::new(),
+        coverage: true,
+        coverage_runs: None,
     }
 }
 
@@ -172,6 +175,7 @@ fn validates_that_downstream_dependencies_select_local_packages() {
     fs::write(
         &metadata,
         json!({
+            "workspace_members": [7, "unknown-member", "path+file:///workspace/local#local@0.1.0"],
             "packages": [
                 {"name": "missing-id"},
                 {"id": "missing-name"},
@@ -190,8 +194,11 @@ fn validates_that_downstream_dependencies_select_local_packages() {
         .to_string(),
     )
     .expect("write selected local package metadata");
-    ensure_local_patches_are_selected(&checkout, std::slice::from_ref(&local_package))
-        .expect("accept a resolved local package");
+    assert_eq!(
+        ensure_local_patches_are_selected(&checkout, std::slice::from_ref(&local_package))
+            .expect("accept a resolved local package"),
+        ["local"]
+    );
 
     let error_documents = [
         (json!({}), "did not contain packages"),
@@ -222,7 +229,7 @@ fn validates_that_downstream_dependencies_select_local_packages() {
         ensure_local_patches_are_selected(&checkout, std::slice::from_ref(&local_package))
             .expect_err("registry package must not satisfy the local patch")
             .to_string()
-            .contains("did not resolve to this workspace's local package")
+            .contains("did not resolve to the local package")
     );
 
     fs::write(&metadata, "not JSON").expect("write malformed metadata");
