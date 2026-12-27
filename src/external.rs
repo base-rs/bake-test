@@ -9,6 +9,35 @@ use std::process::Command;
 use crate::cargo;
 use crate::metadata::{ExternalRepository, Package};
 
+/// The repositories to test: the one with the checkout name `name`, or every repository when there is no name.
+pub(crate) fn select(
+    repositories: Vec<ExternalRepository>,
+    name: Option<&str>,
+) -> Result<Vec<ExternalRepository>> {
+    let Some(name) = name else {
+        return Ok(repositories);
+    };
+    let names: Vec<_> = repositories
+        .iter()
+        .map(|repository| format!("{:?}", repository.name))
+        .collect();
+    let selected: Vec<_> = repositories
+        .into_iter()
+        .filter(|repository| repository.name == name)
+        .collect();
+    if selected.is_empty() {
+        let configured = if names.is_empty() {
+            "no external repositories are configured".to_owned()
+        } else {
+            format!("the configured names are {}", names.join(", "))
+        };
+        return Err(Error::new(format!(
+            "no external repository has the checkout name {name:?}; {configured}"
+        )));
+    }
+    Ok(selected)
+}
+
 pub(crate) fn checkout(
     context: &bake::Context,
     repository: &ExternalRepository,

@@ -10,7 +10,7 @@ cargo bake --regenerate
 
 In `bake/Cargo.toml`, prefix the requirement `cargo add` writes with `>=`, an open-ended minimum, so that the task package and the task libraries it links keep resolving to one copy of each. Projects that depend on `base-project` already link `bake-test` through it and do not need to add it.
 
-The package registers `test`, `test:coverage`, and `test:external` tasks. `test` runs `cargo test --workspace --locked`; `test:external` runs Cargo tests in the selected downstream repositories without `--locked`, because the lockfiles need to resolve local path patches.
+The package registers `test`, `test:coverage`, `test:external`, and `test:external:list` tasks. `test` runs `cargo test --workspace --locked`; `test:external` runs Cargo tests in the selected downstream repositories without `--locked`, because the lockfiles need to resolve local path patches, and `test:external:list` lists those repositories.
 
 ## Coverage
 
@@ -115,7 +115,9 @@ repository = "https://github.com/socketry/downstream-project"
 branch = "main"
 ```
 
-For a single-package project, use `[[package.metadata.bake.test.external]]`. `branch` defaults to `main`. Add `name = "checkout-name"` when you want the local checkout directory to use a specific name or avoid a name collision. If the list is empty or absent, `test:external` reports that no downstream repositories are configured.
+For a single-package project, use `[[package.metadata.bake.test.external]]`. `branch` defaults to `main`. Each repository has a checkout name: the last segment of its repository URL, such as `downstream-project`, or the `name` you set, such as `name = "checkout-name"`, to choose the local checkout directory or avoid a name collision. Names may contain only letters, numbers, dots, underscores, and hyphens, cannot start with a hyphen, and must be distinct. If the list is empty or absent, `test:external` reports that no downstream repositories are configured.
+
+`test:external` tests every configured repository in turn. `--name NAME` tests only the repository with that checkout name, and fails, listing the configured names, when no repository has it. `test:external:list` prints the checkout names, sorted, as a JSON array on one line, such as `["downstream-project"]`, or `[]` when none are configured; nothing else is written to stdout, so CI can expand a matrix from it, as the canonical workflow below does. End the command with `:: output:json` for the same array indented.
 
 The task clones each repository into `external/<name>/` on first use. It keeps existing Git checkouts and does not fetch, reset, switch branches, or discard local edits. To update a checkout, run Git commands inside it. If the metadata repository no longer matches the checkout, choose a new `name` or move the old directory yourself.
 
@@ -129,7 +131,7 @@ Use this `test.yml` for Socketry Rust repositories. It runs formatting, Clippy, 
 
 Filter both `push` and `pull_request` to `main`. Pull request updates then run through `pull_request`, without a duplicate run from the feature-branch push; merging to `main` still runs the workflow after the merge. Keep `workflow_dispatch` for manual runs.
 
-Every step of these workflows has a timeout, so that a step that stalls, such as an install or a download, fails in minutes rather than at its job's timeout, and a re-run handles a transient failure: 5 minutes, or 10 for the coverage run and the downstream tests, which take longer as a project grows. Give each step that a project adds a timeout too: 5 minutes, or 10 where its slowest recent duration leaves too little margin under 5.
+Every step of these workflows has a timeout, so that a step that stalls, such as an install or a download, fails in minutes rather than at its job's timeout, and a re-run handles a transient failure: 5 minutes, or 10 for the coverage run, which takes longer as a project grows. Give each step that a project adds a timeout too: 5 minutes, or 10 where its slowest recent duration leaves too little margin under 5.
 
 ```yaml
 name: Test
@@ -241,6 +243,8 @@ External compatibility testing is optional. Add `.github/workflows/external.yml`
 
 Use the same event filters as `test.yml`: pull requests targeting `main` and pushes to `main`. This prevents duplicate downstream test runs for a pull request branch while still checking the merged default branch.
 
+The `list` job writes the checkout names from `test:external:list` to its `names` output, and the `test` job tests each repository in a job of its own, so that each one has its own step timeout and its own result, and the run takes as long as the slowest repository rather than all of them together. `fail-fast: false` lets the other repositories finish when one fails. Without repositories, the `test` job is skipped rather than given an empty matrix, which GitHub Actions rejects.
+
 ```yaml
 name: External Tests
 
@@ -255,9 +259,11 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  list:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
+    outputs:
+      names: ${{ steps.list.outputs.names }}
     steps:
       - uses: actions/checkout@v7
         timeout-minutes: 5
@@ -269,9 +275,51 @@ jobs:
       - name: Install Bake launcher
         timeout-minutes: 5
         run: cargo install cargo-bake --locked
+      - name: List downstream repositories
+        id: list
+        timeout-minutes: 5
+        # The assignment fails the step when the task fails; `echo "names=$(...)"` would hide the failure.
+        run: |
+          names=$(cargo bake --locked test:external:list)
+          echo "names=$names" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: list
+    if: needs.list.outputs.names != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        name: ${{ fromJSON(needs.list.outputs.names) }}
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 5
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        timeout-minutes: 5
+        with:
+          cache-shared-key: external-cargo-bake-v1
+      - name: Install Bake launcher
+        timeout-minutes: 5
+        run: cargo install cargo-bake --locked
       - name: Run downstream compatibility tests
-        timeout-minutes: 10
-        run: cargo bake --locked test:external
+        timeout-minutes: 5
+        run: cargo bake --locked test:external --name ${{ matrix.name }}
+
+  external-result:
+    if: always()
+    needs: [list, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require the list and every downstream repository's tests to succeed
+        if: always() && (needs.list.result != 'success' || (needs.list.outputs.names != '[]' && needs.test.result != 'success'))
+        timeout-minutes: 5
+        run: exit 1
 ```
 
-The external task creates fresh checkouts in the workflow's temporary runner and applies the local patches before testing. Remove this workflow when the metadata list becomes empty.
+Require `external-result`, not the `test` jobs, in the main-branch ruleset: the matrix jobs are named after the repositories, so their check names change with the metadata list, and a skipped job counts as passing. The aggregate runs even when a prerequisite fails or the run is cancelled. Its one step fails, and with it the job, unless `list` succeeded and either found no repositories or every `test` job succeeded, so a `test` job skipped for any other reason, such as a cancelled run, fails it too. Checkout names contain only letters, numbers, dots, underscores, and hyphens, and do not start with a hyphen, so they are safe in the JSON output and on the command line.
+
+Each `test` job checks out, patches, and tests one repository, so its test step has the default 5-minute timeout. Raise it to 10 if the slowest repository's recent duration leaves too little margin under 5.
+
+The external task creates fresh checkouts in the workflow's temporary runner and applies the local patches before testing. Remove this workflow, and `external-result` from the ruleset, when the metadata list becomes empty.

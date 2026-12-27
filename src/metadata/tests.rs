@@ -388,6 +388,14 @@ fn rejects_invalid_external_repository_metadata() {
             "checkout names may contain only",
         ),
         (
+            json!({"metadata": {"bake": {"test": {"external": [{"repository": "owner/repo", "name": "--"}]}}}}),
+            "cannot start with a hyphen",
+        ),
+        (
+            json!({"metadata": {"bake": {"test": {"external": [{"repository": "owner/-repo"}]}}}}),
+            "cannot start with a hyphen",
+        ),
+        (
             json!({"metadata": {"bake": {"test": {"external": [{"repository": "https://"}]}}}}),
             "could not derive a checkout name",
         ),

@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use super::{run as run_task, run_coverage, run_external};
+use super::{list_external, run as run_task, run_coverage, run_external};
 use crate::metadata::Package;
 use crate::test_support::{Environment, TemporaryDirectory};
 use bake::{Context, Error, Registry, Task, Value};
@@ -548,7 +548,7 @@ fn handles_empty_and_unpatchable_external_workspaces() {
     );
     let mut context = context(temporary_directory.path());
     assert_eq!(
-        run_external(&mut context, false).expect("no external tests configured"),
+        run_external(&mut context, false, None).expect("no external tests configured"),
         "No downstream repositories are configured for external tests"
     );
     assert!(
@@ -565,10 +565,182 @@ fn handles_empty_and_unpatchable_external_workspaces() {
     let metadata_path = temporary_directory.path().join("workspace-metadata.json");
     fs::write(metadata_path, metadata.to_string()).expect("write external workspace metadata");
     assert!(
-        run_external(&mut context, false)
+        run_external(&mut context, false, None)
             .expect_err("external tests require local packages")
             .to_string()
             .contains("no crates.io packages")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn lists_external_checkout_names_as_one_line_of_json() {
+    let temporary_directory = TemporaryDirectory::new();
+    let environment = Environment::new();
+    let log = prepare_cargo(
+        &environment,
+        temporary_directory.path(),
+        &workspace_metadata(temporary_directory.path(), vec![], vec![]),
+        &json!({}),
+    );
+    let mut context = context_with_hook(temporary_directory.path(), hook_succeeds);
+    assert_eq!(
+        list_external(&mut context).expect("list no repositories"),
+        json!([])
+    );
+    let registry = Registry::discover().expect("discover the test tasks");
+    assert_eq!(
+        registry
+            .run_arguments(
+                temporary_directory.path(),
+                &["test:external:list".to_owned()]
+            )
+            .expect("print no repositories"),
+        "[]\n"
+    );
+
+    // The explicit name is used when set, and otherwise the repository's last segment; names are sorted.
+    let metadata = workspace_metadata(
+        temporary_directory.path(),
+        vec![
+            json!({"repository": "https://github.com/socketry/zeta.git", "name": "custom.name_1-x"}),
+            json!({"repository": "socketry/beta"}),
+            json!({"repository": "git@github.com:socketry/alpha.git"}),
+        ],
+        vec![],
+    );
+    fs::write(
+        temporary_directory.path().join("workspace-metadata.json"),
+        metadata.to_string(),
+    )
+    .expect("write external workspace metadata");
+    assert_eq!(
+        list_external(&mut context).expect("list repositories"),
+        json!(["alpha", "beta", "custom.name_1-x"])
+    );
+    let registry = Registry::discover().expect("discover the test tasks");
+    assert_eq!(
+        registry
+            .run_arguments(
+                temporary_directory.path(),
+                &["test:external:list".to_owned()]
+            )
+            .expect("print repositories"),
+        "[\"alpha\",\"beta\",\"custom.name_1-x\"]\n"
+    );
+    let registry = Registry::discover().expect("discover the test tasks");
+    assert_eq!(
+        registry
+            .run_arguments(
+                temporary_directory.path(),
+                &[
+                    "test:external:list".to_owned(),
+                    "::".to_owned(),
+                    "output:json".to_owned()
+                ]
+            )
+            .expect("print repositories as data"),
+        "[\n  \"alpha\",\n  \"beta\",\n  \"custom.name_1-x\"\n]\n"
+    );
+
+    // Listing neither runs the hook nor tests anything.
+    assert!(!temporary_directory.path().join("before-called").exists());
+    let cargo_calls = fs::read_to_string(log).expect("read Cargo calls");
+    assert!(
+        cargo_calls
+            .lines()
+            .all(|line| line.starts_with("metadata ")),
+        "{cargo_calls}"
+    );
+
+    fs::write(
+        temporary_directory.path().join("workspace-metadata.json"),
+        workspace_metadata(
+            temporary_directory.path(),
+            vec![json!({"repository": "socketry/beta", "name": "../beta"})],
+            vec![],
+        )
+        .to_string(),
+    )
+    .expect("write invalid external workspace metadata");
+    assert!(
+        list_external(&mut context)
+            .expect_err("invalid checkout names fail the listing")
+            .to_string()
+            .contains("external checkout names may contain only")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn selects_one_external_repository_by_checkout_name() {
+    let temporary_directory = TemporaryDirectory::new();
+    let environment = Environment::new();
+    let (package, package_metadata) = local_package(temporary_directory.path());
+    let metadata = workspace_metadata(
+        temporary_directory.path(),
+        vec![
+            json!({"repository": "socketry/alpha"}),
+            json!({"repository": "socketry/beta-repository", "name": "beta"}),
+        ],
+        vec![package_metadata],
+    );
+    let log = prepare_cargo(
+        &environment,
+        temporary_directory.path(),
+        &metadata,
+        &downstream_metadata(&package),
+    );
+    let bin = temporary_directory.path().join("bin");
+    fs::create_dir_all(&bin).expect("create fake command directory");
+    crate::test_support::install_fake_git(&bin);
+    environment.prepend_path(&bin);
+    let git_log = temporary_directory.path().join("git.log");
+    fs::write(&git_log, "").expect("create fake Git log");
+    environment.set("BAKE_TEST_GIT_LOG", &git_log);
+    let mut context = context_with_hook(temporary_directory.path(), hook_succeeds);
+
+    // A name that is not configured fails before any checkout or hook, naming the configured ones.
+    for unknown in ["gamma", "beta-repository"] {
+        let error = run_external(&mut context, false, Some(unknown.to_owned()))
+            .expect_err("an unknown name fails")
+            .to_string();
+        assert_eq!(
+            error,
+            format!(
+                "no external repository has the checkout name {unknown:?}; the configured names are \"alpha\", \"beta\""
+            )
+        );
+    }
+    assert_eq!(fs::read_to_string(&git_log).expect("read Git calls"), "");
+    assert!(!temporary_directory.path().join("before-called").exists());
+
+    let result = run_external(&mut context, false, Some("beta".to_owned()))
+        .expect("test the selected repository");
+    assert_eq!(result, "External tests passed for 1 downstream repository");
+    assert!(temporary_directory.path().join("before-called").exists());
+    let git_calls = fs::read_to_string(&git_log).expect("read Git calls");
+    assert_eq!(git_calls.lines().count(), 1, "{git_calls}");
+    assert!(
+        git_calls.contains("socketry/beta-repository"),
+        "{git_calls}"
+    );
+    assert!(temporary_directory.path().join("external/beta").exists());
+    assert!(!temporary_directory.path().join("external/alpha").exists());
+    let cargo_calls = fs::read_to_string(&log).expect("read Cargo calls");
+    assert_eq!(cargo_calls.matches("test --workspace").count(), 1);
+
+    // With no repositories configured, any name is unknown.
+    fs::write(
+        temporary_directory.path().join("workspace-metadata.json"),
+        workspace_metadata(temporary_directory.path(), vec![], vec![]).to_string(),
+    )
+    .expect("write empty external workspace metadata");
+    assert_eq!(
+        run_external(&mut context, false, Some("beta".to_owned()))
+            .expect_err("a name fails when none are configured")
+            .to_string(),
+        "no external repository has the checkout name \"beta\"; no external repositories are configured"
     );
 }
 
@@ -614,7 +786,7 @@ fn runs_external_tests_for_one_or_many_repositories() {
 
         let mut context = context_with_hook(temporary_directory.path(), hook_succeeds);
         let result =
-            run_external(&mut context, all_targets).expect("run configured downstream tests");
+            run_external(&mut context, all_targets, None).expect("run configured downstream tests");
         assert!(result.contains(expected_label), "{result}");
         assert!(temporary_directory.path().join("before-called").exists());
 
@@ -679,7 +851,7 @@ fn propagates_configured_external_test_failures() {
 
     environment.set("BAKE_TEST_METADATA_EXIT", "7");
     assert!(
-        run_external(&mut context, false)
+        run_external(&mut context, false, None)
             .expect_err("workspace metadata failure should propagate")
             .to_string()
             .contains("cargo metadata failed")
@@ -689,7 +861,7 @@ fn propagates_configured_external_test_failures() {
     let external_root = temporary_directory.path().join("external");
     fs::write(&external_root, "not a directory").expect("create invalid external path");
     assert!(
-        run_external(&mut context, false)
+        run_external(&mut context, false, None)
             .expect_err("external checkout directory creation should fail")
             .to_string()
             .contains("File exists")
@@ -698,7 +870,7 @@ fn propagates_configured_external_test_failures() {
 
     environment.set("BAKE_TEST_GIT_FAIL", "true");
     assert!(
-        run_external(&mut context, false)
+        run_external(&mut context, false, None)
             .expect_err("Git clone failure should propagate")
             .to_string()
             .contains("git clone failed")
@@ -713,7 +885,7 @@ fn propagates_configured_external_test_failures() {
     )
     .expect("write conflicting checkout manifest");
     assert!(
-        run_external(&mut context, false)
+        run_external(&mut context, false, None)
             .expect_err("conflicting downstream patch should propagate")
             .to_string()
             .contains("already patches")
@@ -722,7 +894,7 @@ fn propagates_configured_external_test_failures() {
     fs::remove_dir_all(&external_root).expect("remove conflicting checkout");
     environment.set("BAKE_TEST_FAIL_ON", "update");
     assert!(
-        run_external(&mut context, false)
+        run_external(&mut context, false, None)
             .expect_err("Cargo lockfile update failure should propagate")
             .to_string()
             .contains("cargo update failed")
@@ -741,7 +913,7 @@ fn propagates_configured_external_test_failures() {
     .expect("write metadata with an unpatched dependency");
     environment.set("BAKE_TEST_DOWNSTREAM_METADATA", &downstream_metadata_path);
     assert!(
-        run_external(&mut context, false)
+        run_external(&mut context, false, None)
             .expect_err("unpatched local dependency should propagate")
             .to_string()
             .contains("did not resolve to this workspace's local package")
@@ -758,7 +930,7 @@ fn propagates_configured_external_test_failures() {
     environment.set("BAKE_TEST_DOWNSTREAM_METADATA", &valid_downstream_metadata);
     let mut hook_context = context_with_hook(temporary_directory.path(), hook_fails);
     assert!(
-        run_external(&mut hook_context, false)
+        run_external(&mut hook_context, false, None)
             .expect_err("external test hook failure should propagate")
             .to_string()
             .contains("pre-test hook failed")
@@ -767,7 +939,7 @@ fn propagates_configured_external_test_failures() {
     let mut context = context_with_hook(temporary_directory.path(), hook_succeeds);
     environment.set("BAKE_TEST_FAIL_ON", "test");
     assert!(
-        run_external(&mut context, false)
+        run_external(&mut context, false, None)
             .expect_err("downstream Cargo test failure should propagate")
             .to_string()
             .contains("cargo test --workspace failed in")
