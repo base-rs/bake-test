@@ -1,5 +1,10 @@
 # Releases
 
+## v0.4.1
+
+- Follow a changed external branch or tag in a reused checkout. ([#58](https://github.com/base-rs/bake-test/pull/58))
+- Quote an invalid consumer argument value in its error, correct the cargo-llvm-cov 0.7 pattern note, and select external repositories by reference. ([#57](https://github.com/base-rs/bake-test/pull/57))
+
 ## v0.4.0
 
 **Breaking changes**
