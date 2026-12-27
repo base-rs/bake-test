@@ -513,7 +513,7 @@ fn find_unreachable_macros(source: &str) -> Vec<Range<usize>> {
     ranges
 }
 
-/// Finds, in Rust source already validated by the compiler, the functions whose body is only an empty `match` on `self`, or on `*self` behind a receiver that points to `Self`, alone or in an `async` or `async move` block, with only whitespace and comments around its tokens. Such a body compiles only when `Self` is uninhabited, so the compiler has proved that the function cannot be called. Each starts at its visibility, first qualifier, or `fn`, where LLVM starts its entry region, attributes left out, and ends after its body; see [`UninhabitedFunction::holds`] for the regions it excludes.
+/// Finds, in Rust source already validated by the compiler, the functions whose body is only `match self {}`, alone or in an `async` or `async move` block, with only whitespace and comments around its tokens. On stable Rust, such a body compiles only when `self` is taken by value and `Self` is uninhabited, since an empty match on a reference or a smart pointer such as `Box<Self>` is rejected, so the compiler has proved that the function cannot be called. Each starts at its visibility, first qualifier, or `fn`, where LLVM starts its entry region, attributes left out, and ends after its body; see [`UninhabitedFunction::holds`] for the regions it excludes.
 fn find_uninhabited_functions(source: &str) -> Vec<UninhabitedFunction> {
     let mut functions = Vec::new();
     let mut index = 0;
@@ -597,7 +597,6 @@ fn uninhabited_function(source: &str, index: usize) -> Option<UninhabitedFunctio
         cursor = skip_trivia(source, cursor + 1);
     }
     cursor = identifier_end(source, cursor)?;
-    let parameters = cursor;
 
     let body = signature_end(source, cursor)?;
     let mut cursor = skip_trivia(source, body + 1);
@@ -607,10 +606,10 @@ fn uninhabited_function(source: &str, index: usize) -> Option<UninhabitedFunctio
             cursor = skip_trivia(source, next);
         }
         cursor = punctuation(source, cursor, b'{')?;
-        cursor = empty_match_on_self_end(source, cursor, parameters)?;
+        cursor = empty_match_on_self_end(source, cursor)?;
         cursor = punctuation(source, cursor, b'}')?;
     } else {
-        cursor = empty_match_on_self_end(source, cursor, parameters)?;
+        cursor = empty_match_on_self_end(source, cursor)?;
     }
     if source.as_bytes().get(cursor) != Some(&b'}') {
         return None;
@@ -644,128 +643,15 @@ fn signature_end(source: &str, mut index: usize) -> Option<usize> {
     None
 }
 
-/// The offset after `match self {}` or `match *self {}` starting at `index`, past the trivia that follows it.
-/// `*self` is accepted only when the receiver, in the parameters at `parameters`, points to `Self`, as then `*self` is `Self`; with a `self` by value, `*self` dereferences through the type's own `Deref`, or a raw pointer, and an inhabited type can have either.
-fn empty_match_on_self_end(source: &str, index: usize, parameters: usize) -> Option<usize> {
+/// The offset after `match self {}` starting at `index`, past the trivia that follows it.
+fn empty_match_on_self_end(source: &str, index: usize) -> Option<usize> {
     let mut cursor = skip_trivia(
         source,
         keyword(source, skip_trivia(source, index), "match")?,
     );
-    if source.as_bytes().get(cursor) == Some(&b'*') {
-        if !points_to_self(source, parameters)? {
-            return None;
-        }
-        cursor = skip_trivia(source, cursor + 1);
-    }
     cursor = skip_trivia(source, keyword(source, cursor, "self")?);
     cursor = punctuation(source, cursor, b'{')?;
     punctuation(source, cursor, b'}')
-}
-
-/// Whether the receiver of the parameters that follow the generics at `index` points to `Self`: `&self` or `&mut self`, with or without a lifetime, or `self` typed as a reference to `Self`, `Box<Self>`, `Rc<Self>`, `Arc<Self>`, or a `Pin` of a reference to `Self`; `None` if the parameters cannot be read.
-fn points_to_self(source: &str, index: usize) -> Option<bool> {
-    let bytes = source.as_bytes();
-    let mut cursor = skip_trivia(source, index);
-    if bytes.get(cursor) == Some(&b'<') {
-        cursor = skip_trivia(source, generics_end(source, cursor)?);
-    }
-    cursor = punctuation(source, cursor, b'(')?;
-
-    if let Some(next) = punctuation(source, cursor, b'&') {
-        cursor = next;
-        if bytes.get(cursor) == Some(&b'\'') {
-            cursor += 1;
-            while bytes
-                .get(cursor)
-                .is_some_and(|byte| is_identifier_byte(*byte))
-            {
-                cursor += 1;
-            }
-            cursor = skip_trivia(source, cursor);
-        }
-        if let Some(next) = keyword(source, cursor, "mut") {
-            cursor = skip_trivia(source, next);
-        }
-        return keyword(source, cursor, "self").map(|_| true);
-    }
-
-    let typed = punctuation(
-        source,
-        skip_trivia(source, keyword(source, cursor, "self")?),
-        b':',
-    );
-    let Some(start) = typed else {
-        return Some(false);
-    };
-    let end = bytes[start..]
-        .iter()
-        .position(|byte| matches!(byte, b',' | b')'))
-        .map_or(source.len(), |length| start + length);
-    let receiver: String = source[start..end]
-        .chars()
-        .filter(|character| !character.is_ascii_whitespace())
-        .collect();
-    Some(
-        matches!(receiver.as_str(), "&Self" | "&mutSelf") || {
-            let Some((pointer, pointee)) = receiver
-                .strip_suffix('>')
-                .and_then(|receiver| receiver.split_once('<'))
-            else {
-                return Some(false);
-            };
-            let pointee_is_self = if is_standard(pointer, &["pin"], "Pin") {
-                matches!(pointee, "&Self" | "&mutSelf")
-            } else {
-                pointee == "Self"
-            };
-            pointee_is_self
-                && (is_standard(pointer, &["boxed"], "Box")
-                    || is_standard(pointer, &["rc"], "Rc")
-                    || is_standard(pointer, &["sync"], "Arc")
-                    || is_standard(pointer, &["pin"], "Pin"))
-        },
-    )
-}
-
-/// Whether `path` names the standard library's `name`, in one of `modules`, as `name` or a path to it through `std`, `core`, or `alloc`, with or without a leading `::`.
-fn is_standard(path: &str, modules: &[&str], name: &str) -> bool {
-    let path = path.strip_prefix("::").unwrap_or(path);
-    path == name
-        || ["std", "core", "alloc"].iter().any(|root| {
-            modules
-                .iter()
-                .any(|module| path == format!("{root}::{module}::{name}"))
-        })
-}
-
-/// The offset after the generics that open at `index`, skipping groups and the `>` of `->`.
-fn generics_end(source: &str, mut index: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    while index < source.len() {
-        if let Some(next) = skip_non_code(source, index) {
-            index = next;
-            continue;
-        }
-
-        match source.as_bytes()[index] {
-            b'-' if source.as_bytes().get(index + 1) == Some(&b'>') => index += 1,
-            b'<' => depth += 1,
-            b'>' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(index + 1);
-                }
-            }
-            delimiter @ (b'(' | b'[' | b'{') => {
-                index = matching_group_end(source, index, delimiter);
-                continue;
-            }
-            _ => {}
-        }
-        index += source[index..].chars().next().map_or(1, char::len_utf8);
-    }
-
-    None
 }
 
 /// The offset after the keyword `word` at `index`, if it is there as a whole word.

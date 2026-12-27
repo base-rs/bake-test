@@ -445,23 +445,10 @@ fn uninhabited(source: &str) -> Vec<&str> {
 fn finds_functions_whose_body_is_only_an_empty_match_on_self() {
     for function in [
         "fn plain(self) -> u32 { match self {} }",
-        "fn by_reference(&self) -> u32 { match *self {} }",
-        "fn spaced(&mut self) { match * self { } }",
-        "fn lifetime<'a>(&'a self, _: u8) { match *self {} }",
-        "fn mutable_lifetime(& 'static mut self) { match *self {} }",
-        "fn commented_generics<T /* > */, U: Iterator<Item = &'static str>>(&self) { match *self {} }",
-        "fn generic<F: Fn() -> u8, T: Into<Vec<u8>>, const N: usize>(&self, _: [F; N]) { match *self {} }",
-        "fn typed(self: &Self) { match *self {} }",
-        "fn typed_mutable(self: &mut Self) { match *self {} }",
-        "fn boxed(self: Box<Self>) -> impl Future<Output = ()> { async { match *self {} } }",
-        "fn counted(self: Rc<Self>) { match *self {} }",
-        "fn shared(self: Arc < Self >, _: u8) { match *self {} }",
-        "fn pinned(self: Pin<&Self>) { match *self {} }",
-        "fn pinned_mutable(self: Pin<&mut Self>) { match *self {} }",
-        "fn qualified(self: std::pin::Pin<&mut Self>) { match *self {} }",
-        "fn rooted(self: ::core::pin::Pin<&Self>) { match *self {} }",
-        "fn allocated(self: alloc::sync::Arc<Self>) { match *self {} }",
-        "fn standard_box(self: std::boxed::Box<Self>) { match *self {} }",
+        "fn mutable(mut self) { match  self { } }",
+        "fn typed(self: Self) { match self {} }",
+        "fn lifetime<'a>(self, _: &'a u8) { match self {} }",
+        "fn generic<F: Fn() -> u8, T: Into<Vec<u8>>, const N: usize>(self, _: [F; N]) { match self {} }",
         "fn later(self) -> impl Future<Output = ()> { async { match self {} } }",
         "fn moved(self) -> impl Future<Output = ()> { async move { match self {} } }",
         "pub fn public(self) { match self {} }",
@@ -477,7 +464,7 @@ fn finds_functions_whose_body_is_only_an_empty_match_on_self() {
         "pub $qualifier fn $name(self) { match self {} }",
         "$vis $qualifier fn $name(self) { match self {} }",
         "fn stream<'a, F: Fn() -> u8>(self, _: &'a [u8; { 2 }], _: F) -> Result<(), [u8; 4]>\n    where\n        F: 'a,\n    {\n        async move { match self {} }\n    }",
-        "fn commented(&self) /* before */ {\n    // The type has no values.\n    async /* a */ move /* b */ {\n        /* c */ match /* d */ * /* e */ self /* f */ { /* g */ } // h\n    } // i\n}",
+        "fn commented(self) /* before */ {\n    // The type has no values.\n    async /* a */ move /* b */ {\n        /* c */ match /* d */ self /* f */ { /* g */ } // h\n    } // i\n}",
     ] {
         let source = format!("#[inline]\n{function}\n");
         assert_eq!(uninhabited(&source), [function], "{source}");
@@ -495,12 +482,12 @@ fn finds_functions_whose_body_is_only_an_empty_match_on_self() {
         ["fn $name(self) { match self {} }"]
     );
 
-    let source = "impl Stream for Never {\n    #[allow(clippy::manual_async_fn)]\n    fn first(self) { match self {} }\n    fn second(&self) { match *self {} }\n}\n";
+    let source = "impl Stream for Never {\n    #[allow(clippy::manual_async_fn)]\n    fn first(self) { match self {} }\n    fn second(mut self) { match self {} }\n}\n";
     assert_eq!(
         uninhabited(source),
         [
             "fn first(self) { match self {} }",
-            "fn second(&self) { match *self {} }"
+            "fn second(mut self) { match self {} }"
         ]
     );
 }
@@ -512,26 +499,15 @@ fn measures_functions_that_do_more_than_an_empty_match_on_self() {
         "fn other(self, never: Never) { match never {} }",
         "fn field(self) { match self.0 {} }",
         "fn twice(&&self) { match **self {} }",
-        // `*self` through a `self` by value, which may be a type with values that dereferences to an uninhabited one, or a raw pointer.
+        // `*self`, behind any receiver: by value, it may dereference a type with values, or a raw pointer.
+        "fn by_reference(&self) -> u32 { match *self {} }",
+        "fn spaced(&mut self) { match * self { } }",
         "fn by_value(self) { match *self {} }",
         "fn by_value_later(self) -> impl Future<Output = ()> { async move { match *self {} } }",
-        "fn mutable(mut self) { match *self {} }",
-        "fn by_value_typed(self: Self) { match *self {} }",
         "unsafe fn raw(self) -> u8 { match *self {} }",
-        "fn wrapped(self: Box<Self, A>) { match *self {} }",
-        // Other pointers, or others' types of the same names, are not recognized, and stay measured.
-        "fn pinned_box(self: Pin<Box<Self>>) { match *self {} }",
-        "fn boxed_reference(self: Box<&Self>) { match *self {} }",
-        "fn own_pin(self: my::pin::Pin<&Self>) { match *self {} }",
-        "fn wrong_module(self: std::rc::Arc<Self>) { match *self {} }",
-        "fn handle(self: Handle) { match *self {} }",
-        "fn commented_type(self: Box</* a */Self>) { match *self {} }",
-        "fn generic<F: Fn() -> u8>(self, _: F) { match *self {} }",
-        "fn reference_later(&self, other: Self) { match *other {} }",
-        "fn not_a_receiver(&value: &Never) { match *self {} }",
-        "fn no_receiver() { match *self {} }",
-        "fn unclosed<T(self) { match *self {} }",
-        "fn no_parameters<T> { match *self {} }",
+        "fn boxed(self: Box<Self>) { match *self {} }",
+        "fn pinned(self: Pin<&mut Self>) { match *self {} }",
+        "fn commented(&self) { match /* a */ * /* b */ self {} }",
         "fn grouped(self) { match (self) {} }",
         "fn named(self) { match selfish {} }",
         "fn mismatched(self) { matches self {} }",
@@ -573,7 +549,7 @@ fn measures_functions_that_do_more_than_an_empty_match_on_self() {
 #[test]
 fn excludes_the_regions_of_uninhabited_functions_and_counts_them() {
     let directory = TemporaryDirectory::new();
-    let source = "impl Stream for Never {\n    fn stream(self) -> u32 {\n        async move { match self {} }\n    }\n}\n\nimpl Never {\n    pub fn other(&self) -> u32 { match *self {} }\n}\n\nfn work() {\n    run();\n    unreachable!(\"never\");\n}\n";
+    let source = "impl Stream for Never {\n    fn stream(self) -> u32 {\n        async move { match self {} }\n    }\n}\n\nimpl Never {\n    pub fn other(mut self) -> u32 { match self {} }\n}\n\nfn work() {\n    run();\n    unreachable!(\"never\");\n}\n";
     let path = source_path(&directory, source);
     let stream = source.find("fn stream").expect("stream");
     let stream_end = source.find("}\n}\n\nimpl Never").expect("stream's end") + 1;
@@ -591,7 +567,7 @@ fn excludes_the_regions_of_uninhabited_functions_and_counts_them() {
             ),
             function(
                 &path,
-                vec![region_for(source, "pub fn other(&self) -> u32", 0)],
+                vec![region_for(source, "pub fn other(mut self) -> u32", 0)],
             ),
             function(
                 &path,
@@ -714,9 +690,11 @@ pub async fn run<S: Stream>(value: Option<S>) -> u32 {
 
     let summary = summarize(&report, directory.path(), &[]).expect("summarize coverage");
 
-    assert!(summary.is_complete());
-    assert_eq!(summary.measured_regions, 1);
-    assert_eq!(summary.excluded_uninhabited_functions, 3);
+    // `later` and `boxed` match on `*self`, and stay measured.
+    assert_eq!(summary.measured_regions, 4);
+    assert_eq!(summary.excluded_uninhabited_functions, 1);
+    assert_eq!(summary.uncovered_regions.len(), 3);
+    assert_eq!(summary.uncovered_regions[0].start.line, 27);
 }
 
 #[test]
