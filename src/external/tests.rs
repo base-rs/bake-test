@@ -266,3 +266,354 @@ fn runs_downstream_cargo_commands_and_propagates_failures() {
             .contains("cargo fail failed in")
     );
 }
+
+/// Run a real Git, with no global or system configuration, for setting up test repositories.
+fn real_git(directory: &std::path::Path, arguments: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .current_dir(directory)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(arguments)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("run Git");
+    assert!(
+        output.status.success(),
+        "git {arguments:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// A downstream repository with a `main` branch of two commits, the second tagged `v1`, a `locked` branch that commits a `Cargo.lock`, and a `feature` branch.
+fn origin_repository(root: &std::path::Path) -> PathBuf {
+    let origin = root.join("origin");
+    fs::create_dir_all(&origin).unwrap();
+    real_git(&origin, &["init", "--quiet"]);
+    fs::write(
+        origin.join("Cargo.toml"),
+        "[package]\nname = \"downstream\"\nversion = \"0.1.0\"\n\n[dependencies]\nlocal = \"0.1\"\n",
+    )
+    .unwrap();
+    fs::write(origin.join(".gitignore"), "/target/\n").unwrap();
+    fs::write(origin.join("README.md"), "first\n").unwrap();
+    real_git(&origin, &["add", "."]);
+    real_git(&origin, &["commit", "--quiet", "-m", "First."]);
+    fs::write(origin.join("README.md"), "second\n").unwrap();
+    real_git(&origin, &["commit", "--quiet", "-am", "Second."]);
+    real_git(&origin, &["tag", "-a", "v1", "-m", "v1"]);
+    real_git(&origin, &["switch", "--quiet", "-c", "locked"]);
+    fs::write(origin.join("Cargo.lock"), "version = 4\n").unwrap();
+    real_git(&origin, &["add", "Cargo.lock"]);
+    real_git(&origin, &["commit", "--quiet", "-m", "Lock."]);
+    real_git(&origin, &["switch", "--quiet", "-c", "feature", "main"]);
+    fs::write(origin.join("feature.txt"), "feature\n").unwrap();
+    real_git(&origin, &["add", "feature.txt"]);
+    real_git(&origin, &["commit", "--quiet", "-m", "Feature."]);
+    real_git(&origin, &["switch", "--quiet", "main"]);
+    origin
+}
+
+/// A local package to patch into a checkout, as the task does.
+fn local_package(root: &std::path::Path) -> Package {
+    let local = root.join("local");
+    fs::create_dir_all(&local).unwrap();
+    fs::write(
+        local.join("Cargo.toml"),
+        "[package]\nname = \"local\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    Package {
+        manifest_path: local.join("Cargo.toml"),
+        ..package("path+file:///local#0.1.0", "local")
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn follows_a_changed_branch_or_tag_when_reusing_a_checkout() {
+    let temporary_directory = TemporaryDirectory::new();
+    let _environment = Environment::new();
+    let root = temporary_directory.path();
+    let origin = origin_repository(root);
+    let local = local_package(root);
+    let context = Registry::new().context(root);
+    let mut downstream = repository("downstream", origin.to_str().unwrap());
+
+    downstream.branch = "locked".to_owned();
+    let path = checkout(&context, &downstream).expect("clone the locked branch");
+    // The task's own changes: its patch, an updated lockfile, and build output Git ignores.
+    crate::manifest::patch_checkout(&path, std::slice::from_ref(&local)).unwrap();
+    fs::write(path.join("Cargo.lock"), "version = 4\n# updated\n").unwrap();
+    fs::create_dir_all(path.join("target")).unwrap();
+    fs::write(path.join("target/output"), "built\n").unwrap();
+
+    downstream.branch = "main".to_owned();
+    checkout(&context, &downstream).expect("move to main");
+    assert_eq!(
+        real_git(&path, &["symbolic-ref", "--short", "HEAD"]),
+        "main"
+    );
+    assert_eq!(
+        real_git(&path, &["rev-parse", "--abbrev-ref", "main@{upstream}"]),
+        "origin/main"
+    );
+    assert_eq!(real_git(&path, &["status", "--porcelain"]), "");
+    assert!(!path.join("Cargo.lock").exists());
+    assert!(path.join("target/output").exists());
+
+    // A lockfile the task created, in a repository that does not commit one.
+    crate::manifest::patch_checkout(&path, std::slice::from_ref(&local)).unwrap();
+    fs::write(path.join("Cargo.lock"), "version = 4\n").unwrap();
+    downstream.branch = "feature".to_owned();
+    checkout(&context, &downstream).expect("move to feature");
+    assert_eq!(
+        real_git(&path, &["symbolic-ref", "--short", "HEAD"]),
+        "feature"
+    );
+    assert!(path.join("feature.txt").exists());
+    assert!(!path.join("Cargo.lock").exists());
+    assert_eq!(real_git(&path, &["status", "--porcelain"]), "");
+
+    downstream.branch = "v1".to_owned();
+    checkout(&context, &downstream).expect("move to the tag");
+    assert_eq!(real_git(&path, &["tag", "--points-at", "HEAD"]), "v1");
+    assert_eq!(
+        fs::read_to_string(path.join("README.md")).unwrap(),
+        "second\n"
+    );
+
+    // On the configured tag, the checkout is kept as it is, without fetching: offline, and with an edit.
+    let moved = root.join("origin-moved");
+    fs::rename(&origin, &moved).unwrap();
+    fs::write(path.join("README.md"), "edited\n").unwrap();
+    checkout(&context, &downstream).expect("keep the checkout on its tag");
+    assert_eq!(
+        fs::read_to_string(path.join("README.md")).unwrap(),
+        "edited\n"
+    );
+    real_git(&path, &["checkout", "--quiet", "--", "README.md"]);
+
+    downstream.branch = "main".to_owned();
+    let error = checkout(&context, &downstream)
+        .expect_err("a checkout that must move cannot be fetched")
+        .to_string();
+    assert!(
+        error.contains("is detached at v1, but Cargo.toml lists \"main\", and fetching it failed, so it cannot be moved there: git fetch --quiet --tags origin failed in"),
+        "{error}"
+    );
+    fs::rename(&moved, &origin).unwrap();
+
+    downstream.branch = "0123abc".to_owned();
+    let error = checkout(&context, &downstream)
+        .expect_err("a commit cannot be configured")
+        .to_string();
+    assert!(
+        error.ends_with("is detached at v1, but Cargo.toml lists \"0123abc\", which names no branch or tag on origin; to pin a commit, make a branch or tag for it"),
+        "{error}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_to_move_a_checkout_with_changes_or_commits_of_its_own() {
+    let temporary_directory = TemporaryDirectory::new();
+    let _environment = Environment::new();
+    let root = temporary_directory.path();
+    let origin = origin_repository(root);
+    let local = local_package(root);
+    let context = Registry::new().context(root);
+    let mut downstream = repository("downstream", origin.to_str().unwrap());
+    let path = checkout(&context, &downstream).expect("clone main");
+    downstream.branch = "feature".to_owned();
+    let refused = |downstream: &ExternalRepository| {
+        checkout(&context, downstream)
+            .expect_err("the checkout should not be moved")
+            .to_string()
+    };
+    let moving = format!(
+        "{} is on branch \"main\", but Cargo.toml lists \"feature\"",
+        path.display()
+    );
+
+    fs::write(path.join("README.md"), "edited\n").unwrap();
+    fs::write(path.join("notes.txt"), "notes\n").unwrap();
+    assert_eq!(
+        refused(&downstream),
+        format!(
+            "{moving}, and it has changes the task did not make: M \"README.md\", ?? \"notes.txt\"; commit or discard them, or move the directory, before running again"
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(path.join("README.md")).unwrap(),
+        "edited\n"
+    );
+    real_git(&path, &["checkout", "--quiet", "--", "README.md"]);
+    fs::remove_file(path.join("notes.txt")).unwrap();
+
+    // A manifest edit besides the task's patch is the user's.
+    crate::manifest::patch_checkout(&path, std::slice::from_ref(&local)).unwrap();
+    let manifest = fs::read_to_string(path.join("Cargo.toml")).unwrap();
+    fs::write(
+        path.join("Cargo.toml"),
+        manifest.replace("local = \"0.1\"", "local = \"0.2\""),
+    )
+    .unwrap();
+    assert!(refused(&downstream).contains("changes the task did not make: M \"Cargo.toml\";"));
+    real_git(&path, &["checkout", "--quiet", "--", "Cargo.toml"]);
+
+    real_git(&path, &["mv", "README.md", "READ.md"]);
+    assert!(refused(&downstream).contains("changes the task did not make: R \"READ.md\";"));
+    real_git(&path, &["reset", "--quiet", "--hard"]);
+
+    fs::write(path.join("README.md"), "committed\n").unwrap();
+    real_git(&path, &["commit", "--quiet", "-am", "Local."]);
+    assert_eq!(
+        refused(&downstream),
+        format!(
+            "{moving}, and HEAD has commits that are not on origin (1); push or move them, or move the directory, before running again"
+        )
+    );
+    real_git(&path, &["reset", "--quiet", "--hard", "origin/main"]);
+
+    real_git(&path, &["switch", "--quiet", "feature"]);
+    fs::write(path.join("feature.txt"), "local\n").unwrap();
+    real_git(&path, &["commit", "--quiet", "-am", "Local feature."]);
+    real_git(&path, &["switch", "--quiet", "main"]);
+    assert!(refused(&downstream).contains("and feature has commits that are not on origin (1);"));
+
+    real_git(&path, &["switch", "--quiet", "--detach", "HEAD~1"]);
+    fs::write(path.join("notes.txt"), "notes\n").unwrap();
+    assert!(
+        refused(&downstream).contains("is at a detached commit, but Cargo.toml lists \"feature\"")
+    );
+}
+
+#[test]
+fn recognizes_only_the_tasks_own_patch_as_its_change() {
+    use super::branch::differs_only_by_task_patches as only;
+
+    let committed = "[package]\nname = \"downstream\"\n";
+    assert!(only(committed, committed));
+    assert!(only(
+        committed,
+        "[package]\nname = \"downstream\"\n\n[patch]\n\n[patch.crates-io]\nlocal = { path = \"../..\" }\n"
+    ));
+    assert!(!only(
+        committed,
+        "[package]\nname = \"downstream\"\n\n[patch.crates-io]\nlocal = { git = \"https://example.invalid/local\" }\n"
+    ));
+    assert!(!only(
+        committed,
+        "[package]\nname = \"downstream\"\n\n[patch.crates-io]\nlocal = { path = \"../..\", version = \"0.1\" }\n"
+    ));
+    assert!(!only(
+        committed,
+        "[package]\nname = \"downstream\"\n\n[patch.crates-io]\nlocal = { path = 1 }\n"
+    ));
+    assert!(!only(
+        committed,
+        "[package]\nname = \"downstream\"\n\n[patch.other]\nlocal = { path = \"../..\" }\n"
+    ));
+    assert!(!only(committed, "[package\n"));
+    assert!(!only("[package\n", committed));
+
+    let patched = "[package]\nname = \"downstream\"\n\n[patch.crates-io]\nother = { path = \"vendor/other\" }\n";
+    assert!(only(
+        patched,
+        "[package]\nname = \"downstream\"\n\n[patch.crates-io]\nother = { path = \"vendor/other\" }\nlocal = { path = \"../..\" }\n"
+    ));
+    assert!(!only(
+        patched,
+        "[package]\nname = \"downstream\"\n\n[patch.crates-io]\nother = { path = \"../..\" }\n"
+    ));
+    assert!(!only(patched, committed));
+}
+
+#[cfg(unix)]
+#[test]
+fn reports_git_startup_errors_when_reading_where_a_checkout_is() {
+    let environment = Environment::new();
+    let temporary_directory = TemporaryDirectory::new();
+    let bin = temporary_directory.path().join("empty-bin");
+    fs::create_dir_all(&bin).unwrap();
+    environment.set("PATH", &bin);
+    assert!(super::branch::follow(temporary_directory.path(), "main").is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn reports_git_failures_while_moving_a_checkout() {
+    let temporary_directory = TemporaryDirectory::new();
+    let environment = Environment::new();
+    let root = temporary_directory.path();
+    let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|directory| directory.join("git"))
+        .find(|git| git.is_file())
+        .expect("find the real Git");
+    let origin = origin_repository(root);
+    let local = local_package(root);
+    let context = Registry::new().context(root);
+    let mut downstream = repository("downstream", origin.to_str().unwrap());
+    let path = checkout(&context, &downstream).expect("clone main");
+
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    crate::test_support::install_failing_git(&bin);
+    environment.prepend_path(&bin);
+    environment.set("BAKE_TEST_REAL_GIT", &real);
+    downstream.branch = "feature".to_owned();
+    for (subcommand, command) in [
+        (
+            "status",
+            "git status --porcelain=v1 -z --untracked-files=all",
+        ),
+        (
+            "rev-list",
+            "git rev-list --count HEAD --not --remotes=origin --tags",
+        ),
+        (
+            "switch",
+            "git switch --quiet --force-create feature --track refs/remotes/origin/feature",
+        ),
+    ] {
+        environment.set("BAKE_TEST_GIT_FAIL_SUBCOMMAND", subcommand);
+        let error = checkout(&context, &downstream)
+            .expect_err("a failing Git command should be reported")
+            .to_string();
+        assert_eq!(
+            error,
+            format!(
+                "{command} failed in {}: fake {subcommand} failure",
+                path.display()
+            )
+        );
+    }
+
+    // A manifest whose committed version cannot be read counts as changed by someone else.
+    crate::manifest::patch_checkout(&path, std::slice::from_ref(&local)).unwrap();
+    environment.set("BAKE_TEST_GIT_FAIL_SUBCOMMAND", "show");
+    assert!(
+        checkout(&context, &downstream)
+            .expect_err("an unreadable committed manifest should refuse the move")
+            .to_string()
+            .contains("changes the task did not make: M \"Cargo.toml\";")
+    );
+    environment.remove("BAKE_TEST_GIT_FAIL_SUBCOMMAND");
+    checkout(&context, &downstream).expect("move once Git works");
+    assert_eq!(
+        real_git(&path, &["symbolic-ref", "--short", "HEAD"]),
+        "feature"
+    );
+}

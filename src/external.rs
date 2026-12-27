@@ -9,6 +9,9 @@ use std::process::Command;
 use crate::metadata::{self, ExternalRepository, Package, Workspace};
 use crate::{cargo, manifest};
 
+#[path = "external/branch.rs"]
+mod branch;
+
 /// The repositories to test: the one with the checkout name `name`, or every repository when there is no name.
 pub(crate) fn select<'a>(
     repositories: &'a [ExternalRepository],
@@ -143,6 +146,7 @@ fn checkout(context: &bake::Context, repository: &ExternalRepository) -> Result<
             )));
         }
         ensure_origin(&destination, &repository.repository)?;
+        branch::follow(&destination, &repository.branch)?;
         return Ok(destination);
     }
 
