@@ -205,7 +205,7 @@ pub(crate) struct SourceFile {
     text: String,
     line_starts: Vec<usize>,
     unreachable_macros: Vec<Range<usize>>,
-    uninhabited_functions: Vec<Range<usize>>,
+    uninhabited_functions: Vec<UninhabitedFunction>,
 }
 
 impl SourceFile {
@@ -291,7 +291,7 @@ impl SourceFile {
     pub(crate) fn uninhabited_function(&self, span: &Range<usize>) -> Option<usize> {
         self.uninhabited_functions
             .iter()
-            .position(|function| contains(function, span))
+            .position(|function| function.holds(span))
     }
 
     /// Whether `span` is left out of coverage, inside an `unreachable!()` call or an uninhabited function.
@@ -514,8 +514,8 @@ fn find_unreachable_macros(source: &str) -> Vec<Range<usize>> {
 }
 
 /// Finds, in Rust source already validated by the compiler, the functions whose body is only an empty `match` on `self` or `*self`, alone or in an `async` or `async move` block, with only whitespace and comments around its tokens. Such a body compiles only when the matched value's type is uninhabited, so the compiler has proved that the function cannot be called. Each range runs from the function's visibility, or its first qualifier, or `fn`, where LLVM starts the function's entry region, to the end of its body; attributes are left out.
-fn find_uninhabited_functions(source: &str) -> Vec<Range<usize>> {
-    let mut ranges = Vec::new();
+fn find_uninhabited_functions(source: &str) -> Vec<UninhabitedFunction> {
+    let mut functions = Vec::new();
     let mut index = 0;
 
     while index < source.len() {
@@ -524,33 +524,45 @@ fn find_uninhabited_functions(source: &str) -> Vec<Range<usize>> {
             continue;
         }
 
-        if let Some(end) = uninhabited_function_end(source, index) {
-            ranges.push(index..end);
-            index = end;
+        if let Some(function) = uninhabited_function(source, index) {
+            index = function.end;
+            functions.push(function);
             continue;
         }
 
         index += source[index..].chars().next().map_or(1, char::len_utf8);
     }
 
-    ranges
+    functions
 }
 
-/// The end of the function whose visibility, first qualifier, or `fn` starts at `index`, if its body is only an empty `match` on `self`.
-fn uninhabited_function_end(source: &str, index: usize) -> Option<usize> {
+/// A function that cannot run, by its offsets in its source file.
+#[derive(Debug)]
+struct UninhabitedFunction {
+    /// Where its visibility, first qualifier, or `fn` starts.
+    start: usize,
+    /// Its body's opening brace.
+    body: usize,
+    /// After its body's closing brace.
+    end: usize,
+}
+
+impl UninhabitedFunction {
+    /// Whether `span` is the function's own: its entry region, which starts where the function does, or a region in its body. A region strictly inside the signature, such as an array length, is not, as a macro given the function may have used those tokens in code of its own.
+    fn holds(&self, span: &Range<usize>) -> bool {
+        span.end <= self.end && (span.start == self.start || span.start >= self.body)
+    }
+}
+
+/// The function whose visibility, first qualifier, or `fn` starts at `index`, if its body is only an empty `match` on `self`.
+fn uninhabited_function(source: &str, index: usize) -> Option<UninhabitedFunction> {
     // Not part of an identifier, nor a raw identifier such as `r#fn`.
     if !is_identifier_boundary_before(source, index) || source[..index].ends_with("r#") {
         return None;
     }
 
     let mut cursor = index;
-    // A macro template's `$vis` stands for the visibility, and LLVM starts the entry region there.
-    if source.as_bytes().get(cursor) == Some(&b'$') {
-        cursor = skip_trivia(
-            source,
-            identifier_end(source, skip_trivia(source, cursor + 1))?,
-        );
-    } else if let Some(next) = keyword(source, cursor, "pub") {
+    if let Some(next) = keyword(source, cursor, "pub") {
         cursor = skip_trivia(source, next);
         if source.as_bytes().get(cursor) == Some(&b'(') {
             cursor = skip_trivia(source, matching_group_end(source, cursor, b'('));
@@ -562,6 +574,12 @@ fn uninhabited_function_end(source: &str, index: usize) -> Option<usize> {
             .find_map(|qualifier| keyword(source, cursor, qualifier))
         {
             cursor = skip_trivia(source, next);
+        } else if source.as_bytes().get(cursor) == Some(&b'$') {
+            // A macro template's metavariable, such as `$vis`, stands for the visibility or a qualifier, and LLVM starts the entry region there.
+            cursor = skip_trivia(
+                source,
+                identifier_end(source, skip_trivia(source, cursor + 1))?,
+            );
         } else if let Some(next) = keyword(source, cursor, "extern") {
             cursor = skip_trivia(source, next);
             if let Some(next) =
@@ -596,7 +614,11 @@ fn uninhabited_function_end(source: &str, index: usize) -> Option<usize> {
     if source.as_bytes().get(cursor) != Some(&b'}') {
         return None;
     }
-    Some(cursor + 1)
+    Some(UninhabitedFunction {
+        start: index,
+        body,
+        end: cursor + 1,
+    })
 }
 
 /// The offset of the opening brace of the body of the function whose signature continues at `index`, or `None` if it has none, as in a trait's declaration; braces inside parentheses or brackets, such as in an array length, are skipped. Angle brackets are not tracked, as `->` and comparisons make them ambiguous, so a brace at the top level of a generic argument, as in `-> A<{ 1 }>`, is taken for the body, which then does not match: the function is measured, never wrongly excluded. Likewise only ASCII whitespace counts between tokens.

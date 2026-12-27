@@ -433,11 +433,11 @@ fn leaves_lifetimes_and_labels_as_code_and_skips_character_literals() {
     assert!(find_unreachable_macros("'\\\nunreachable!()").len() == 1);
 }
 
-/// The single uninhabited function found in `source`, as its text.
+/// The uninhabited functions found in `source`, as their texts.
 fn uninhabited(source: &str) -> Vec<&str> {
     find_uninhabited_functions(source)
         .into_iter()
-        .map(|range| &source[range])
+        .map(|function| &source[function.start..function.end])
         .collect()
 }
 
@@ -459,6 +459,8 @@ fn finds_functions_whose_body_is_only_an_empty_match_on_self() {
         "$vis fn templated(self) { match self {} }",
         "$ vis fn spaced_template(self) { match self {} }",
         "$vis fn $name(self) -> impl Future<Output = u32> { async move { match self {} } }",
+        "pub $qualifier fn $name(self) { match self {} }",
+        "$vis $qualifier fn $name(self) { match self {} }",
         "fn stream<'a, F: Fn() -> u8>(self, _: &'a [u8; { 2 }], _: F) -> Result<(), [u8; 4]>\n    where\n        F: 'a,\n    {\n        async move { match self {} }\n    }",
         "fn commented(self) /* before */ {\n    // The type has no values.\n    async /* a */ move /* b */ {\n        /* c */ match /* d */ * /* e */ self /* f */ { /* g */ } // h\n    } // i\n}",
     ] {
@@ -581,7 +583,7 @@ fn excludes_the_regions_of_uninhabited_functions_and_counts_them() {
 #[test]
 fn measures_regions_outside_an_uninhabited_function() {
     let directory = TemporaryDirectory::new();
-    let source = "impl Never {\n    #[inline]\n    pub fn never(self) { match self {} }\n}\nfn work() { run(); }\n";
+    let source = "impl Never {\n    #[inline]\n    pub fn never(self, _: [u8; { 1 }]) { match self {} }\n}\nfn work() { run(); }\n";
     let path = source_path(&directory, source);
     let start = source.find("pub fn never").expect("never");
     let end = source.find("}\n}\n").expect("never's end") + 1;
@@ -590,10 +592,13 @@ fn measures_regions_outside_an_uninhabited_function() {
         vec![function(
             &path,
             vec![
-                region_for(source, "pub fn never(self)", 0),
+                region_for(source, "pub fn never(self, _: [u8; { 1 }])", 0),
+                region_for(source, "match self {}", 0),
                 // From the attribute, or one byte past the body: outside the function.
-                region_for(source, "#[inline]\n    pub fn never(self)", 0),
+                region_for(source, "#[inline]\n    pub fn never(self", 0),
                 region_for_range(source, start, end + 1, 0),
+                // Inside the signature, where a macro may have taken it from into code of its own.
+                region_for(source, "{ 1 }", 0),
                 region_for(source, "run()", 0),
             ],
         )],
@@ -602,10 +607,10 @@ fn measures_regions_outside_an_uninhabited_function() {
     let summary = summarize(&report, directory.path(), &[]).expect("summarize coverage");
 
     assert_eq!(summary.excluded_uninhabited_functions, 1);
-    assert_eq!(summary.measured_regions, 3);
-    assert_eq!(summary.uncovered_regions.len(), 3);
+    assert_eq!(summary.measured_regions, 4);
+    assert_eq!(summary.uncovered_regions.len(), 4);
     assert!(summary.failure_message().starts_with(
-        "region coverage is 0/3 measured source regions (excluded: 0 unreachable regions, 1 uninhabited function); 3 source regions remain uncovered"
+        "region coverage is 0/4 measured source regions (excluded: 0 unreachable regions, 1 uninhabited function); 4 source regions remain uncovered"
     ));
 }
 
