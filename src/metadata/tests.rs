@@ -666,7 +666,7 @@ fn rejects_invalid_consumer_coverage_settings() {
         ),
         (
             json!([{"repository": "o/a", "arguments": ["-p", "--no-run"]}]),
-            "arguments leave \"-p\" without a value",
+            "Cargo metadata external test entry \"a\": arguments give \"-p\" the value \"--no-run\", which starts with `-`; give it one not starting with `-` or `@`, in the next argument before any `--` or after `=`",
         ),
         (
             json!([{"repository": "o/a", "arguments": ["--lib=yes"]}]),
@@ -682,11 +682,15 @@ fn rejects_invalid_consumer_coverage_settings() {
         ),
         (
             json!([{"repository": "o/a", "arguments": ["--features=-x"]}]),
-            "arguments leave \"--features\" without a value",
+            "arguments give \"--features\" the value \"-x\", which starts with `-`",
         ),
         (
             json!([{"repository": "o/a", "arguments": ["--profile", "@arguments"]}]),
-            "arguments leave \"--profile\" without a value",
+            "arguments give \"--profile\" the value \"@arguments\", which starts with `@`",
+        ),
+        (
+            json!([{"repository": "o/a", "arguments": ["--features=@arguments"]}]),
+            "arguments give \"--features\" the value \"@arguments\", which starts with `@`",
         ),
         (
             json!([{"repository": "o/a", "arguments": [["--lib"], ["-p", "app@0.5"]]}]),

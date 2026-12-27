@@ -10,19 +10,19 @@ use crate::metadata::{self, ExternalRepository, Package, Workspace};
 use crate::{cargo, manifest};
 
 /// The repositories to test: the one with the checkout name `name`, or every repository when there is no name.
-pub(crate) fn select(
-    repositories: Vec<ExternalRepository>,
+pub(crate) fn select<'a>(
+    repositories: &'a [ExternalRepository],
     name: Option<&str>,
-) -> Result<Vec<ExternalRepository>> {
+) -> Result<Vec<&'a ExternalRepository>> {
     let Some(name) = name else {
-        return Ok(repositories);
+        return Ok(repositories.iter().collect());
     };
     let names: Vec<_> = repositories
         .iter()
         .map(|repository| format!("{:?}", repository.name))
         .collect();
     let selected: Vec<_> = repositories
-        .into_iter()
+        .iter()
         .filter(|repository| repository.name == name)
         .collect();
     if selected.is_empty() {

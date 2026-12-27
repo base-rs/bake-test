@@ -157,8 +157,8 @@ fn run_external(
     name: Option<String>,
 ) -> Result<String> {
     let workspace = metadata::read_workspace(context)?;
-    let repositories = external::select(workspace.external_repositories.clone(), name.as_deref())?;
-    if repositories.is_empty() {
+    let selected = external::select(&workspace.external_repositories, name.as_deref())?;
+    if selected.is_empty() {
         return Ok("No downstream repositories are configured for external tests".to_owned());
     }
     if workspace.packages.is_empty() {
@@ -167,7 +167,6 @@ fn run_external(
         ));
     }
 
-    let selected: Vec<_> = repositories.iter().collect();
     let checkouts = external::prepare(context, &workspace, &selected)?;
 
     run_before_test_hook(context)?;
