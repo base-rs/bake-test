@@ -63,6 +63,11 @@ Prepare a release with `cargo bake cargo:release:patch` (or `minor`, `major`, or
 
 See [releases.md](releases.md) for the full release history.
 
+### v0.4.1
+
+- Follow a changed external branch or tag in a reused checkout. ([#58](https://github.com/base-rs/bake-test/pull/58))
+- Quote an invalid consumer argument value in its error, correct the cargo-llvm-cov 0.7 pattern note, and select external repositories by reference. ([#57](https://github.com/base-rs/bake-test/pull/57))
+
 ### v0.4.0
 
 **Breaking changes**
@@ -86,10 +91,6 @@ See [releases.md](releases.md) for the full release history.
 ### v0.3.12
 
 - Install the Bake launcher from the separate `cargo-bake` package in the canonical workflows, and start new caches for the jobs that install it, since caches holding `cargo-bake` installed from `bake` block installing it from `cargo-bake`.
-
-### v0.3.11
-
-- Skip documentation tests in `test:coverage` when the selected workspace packages have no `lib`, `rlib`, or `proc-macro` target, so that the task works in a workspace of binaries, such as a Cargo subcommand with a private task package, instead of failing because `cargo test --doc` finds no library. Libraries with `doctest = false`, and selections other than a workspace member's exact name, still run them as before.
 
 <!-- bake-readme:releases:end -->
 
