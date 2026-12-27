@@ -170,7 +170,7 @@ fn move_to(
     };
     let tag = format!("refs/tags/{configured}");
 
-    // Everything the checkout's own refs can decide, checked before fetching. What `configured` is, a branch on origin, which makes the local branch and the refspecs matter, or a tag, is known before fetching only when the checkout already has origin's branch or the tag; otherwise only the checks below decide.
+    // Everything the checkout's own refs can decide, checked before fetching. What `configured` is, a branch on origin, which makes the local branch and the refspecs matter, or a tag, is known before fetching only when the checkout already has origin's branch or the tag; otherwise only the checks below decide. A stale `refs/remotes/origin/<configured>`, for a branch origin no longer has, can make these checks keep a checkout that the fetch would have let move, but never lets one move that the checks below would refuse.
     if early {
         let fetched = "on origin, as last fetched,";
         published("HEAD", "HEAD", fetched)?;
@@ -411,7 +411,7 @@ pub(super) fn differs_only_by_task_patches(
     current.to_string() == committed.to_string()
 }
 
-/// The files that `target` adds to what `HEAD` tracks and that are in the checkout already, which Git therefore ignores here, listed as in [`listed`], or `None`; the task's own `Cargo.lock` is not counted, nor a directory that holds files `HEAD` tracks and `target` does not.
+/// The paths that `target` adds to what `HEAD` tracks and that are in the checkout already, which Git therefore ignores here, listed as in [`listed`], or `None`: a file, or a directory holding files Git ignores, which Git cannot remove for the target's file, unlike one that holds only files `HEAD` tracks, or nothing; the task's own `Cargo.lock` is not counted.
 fn unignored(checkout: &Path, target: &str) -> Result<Option<String>> {
     let changes = git(
         checkout,
@@ -425,24 +425,32 @@ fn unignored(checkout: &Path, target: &str) -> Result<Option<String>> {
         ],
     )?;
     let fields: Vec<&str> = changes.split('\0').collect();
-    let pairs: Vec<(&str, &str)> = fields
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|[status, path]| (*status, *path))
-        .collect();
-    let in_the_way: Vec<String> = pairs
-        .iter()
-        .filter(|(status, path)| {
-            *status == "A"
-                && *path != "Cargo.lock"
-                && checkout.join(path).symlink_metadata().is_ok()
-                && !pairs
-                    .iter()
-                    .any(|(status, other)| *status == "D" && other.starts_with(&format!("{path}/")))
-        })
-        .map(|(_, path)| format!("{path:?}"))
-        .collect();
+    let mut in_the_way = Vec::new();
+    for [status, path] in fields.as_chunks::<2>().0 {
+        if *status != "A" || *path == "Cargo.lock" {
+            continue;
+        }
+        let Ok(metadata) = checkout.join(path).symlink_metadata() else {
+            continue;
+        };
+        if !metadata.is_dir()
+            || !git(
+                checkout,
+                &[
+                    "ls-files",
+                    "-z",
+                    "--others",
+                    "--ignored",
+                    "--exclude-standard",
+                    "--",
+                    &format!("{path}/"),
+                ],
+            )?
+            .is_empty()
+        {
+            in_the_way.push(format!("{path:?}"));
+        }
+    }
     Ok((!in_the_way.is_empty()).then(|| listed(in_the_way)))
 }
 

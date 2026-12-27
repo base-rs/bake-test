@@ -1388,6 +1388,11 @@ fn keeps_an_unrecorded_checkout_with_work_of_its_own_without_fetching() {
     fs::write(origin.join("target/tracked"), "theirs\n").unwrap();
     real_git(&origin, &["add", "--force", "target/tracked"]);
     real_git(&origin, &["commit", "--quiet", "-m", "Track."]);
+    // And one with a file where the others' build output goes.
+    real_git(&origin, &["switch", "--quiet", "-c", "filed", "main"]);
+    fs::write(origin.join("target"), "a file\n").unwrap();
+    real_git(&origin, &["add", "target"]);
+    real_git(&origin, &["commit", "--quiet", "-m", "File."]);
     real_git(&origin, &["switch", "--quiet", "main"]);
     let context = Registry::new().context(root);
     let mut downstream = repository("downstream", origin.to_str().unwrap());
@@ -1468,12 +1473,32 @@ fn keeps_an_unrecorded_checkout_with_work_of_its_own_without_fetching() {
     fs::remove_dir_all(path.join("target")).unwrap();
     downstream.branch = "main".to_owned();
 
-    // With nothing of its own in the way, it is fetched and moved.
+    // A directory where the entry's branch has a file is in the way for a file Git ignores in it, but not when empty.
+    fs::create_dir_all(path.join("target")).unwrap();
+    fs::write(path.join("target/output"), "built\n").unwrap();
+    downstream.branch = "filed".to_owned();
+    kept(
+        &downstream,
+        "keep a checkout with an ignored file where the entry's branch has a file",
+    );
+    environment.set("BAKE_TEST_GIT_FAIL_SUBCOMMAND", "ls-files");
+    kept(
+        &downstream,
+        "keep a checkout whose ignored files cannot be listed",
+    );
+    environment.remove("BAKE_TEST_GIT_FAIL_SUBCOMMAND");
+    fs::remove_file(path.join("target/output")).unwrap();
+    checkout(&context, &downstream).expect("move to filed");
+    assert_eq!(fs::read_to_string(path.join("target")).unwrap(), "a file\n");
+    real_git(&path, &["config", "--unset", "bake-test.branch"]);
+
+    // With nothing of its own in the way, it is fetched and moved, a path below a file it removes counting as free.
     fs::write(&git_log, "").unwrap();
-    checkout(&context, &downstream).expect("move to main");
+    downstream.branch = "tracked".to_owned();
+    checkout(&context, &downstream).expect("move to tracked");
     assert_eq!(
         real_git(&path, &["symbolic-ref", "--short", "HEAD"]),
-        "main"
+        "tracked"
     );
     assert!(
         fs::read_to_string(&git_log)
