@@ -1,5 +1,10 @@
 # Releases
 
+## v0.4.3
+
+- Run the canonical test workflow on Linux, and add macOS or Windows only for code that runs only there, with a comment saying what each covers. ([#63](https://github.com/base-rs/bake-test/pull/63))
+- Publish each release when its pull request merges, using Bake Cargo 0.15.0, and run the canonical `test.yml` for merge queue entries. ([#62](https://github.com/base-rs/bake-test/pull/62))
+
 ## v0.4.2
 
 - Exclude the regions of a function whose body is only an empty match on self from coverage. ([#60](https://github.com/base-rs/bake-test/pull/60))
