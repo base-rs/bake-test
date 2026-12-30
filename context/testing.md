@@ -200,7 +200,7 @@ Use this `test.yml` for Socketry Rust repositories. It runs formatting, Clippy, 
 
 Filter both `push` and `pull_request` to `main`. Pull request updates then run through `pull_request`, without a duplicate run from the feature-branch push; merging to `main` still runs the workflow after the merge. Run on `merge_group` too, so that the required `test-result` check reports for each merge queue entry rather than leaving the entry waiting until it times out; the trigger does nothing until the main-branch ruleset has a merge queue. Keep `workflow_dispatch` for manual runs. A workflow with a macOS job also runs on a daily `schedule`, as described after the workflow.
 
-Every step of these workflows has a timeout, so that a step that stalls, such as an install or a download, fails in minutes rather than at its job's timeout, and a re-run handles a transient failure: 5 minutes, or 10 for the coverage run, which takes longer as a project grows. Give each step that a project adds a timeout too: 5 minutes, or 10 where its slowest recent duration leaves too little margin under 5.
+Every step of these workflows has a timeout, so that a step that stalls, such as an install or a download, fails in minutes rather than at its job's timeout, and a re-run handles a transient failure: 5 minutes, or 14 for the coverage run, which takes longer as a project grows. Give each step that a project adds a timeout too: 5 minutes, or 10 where its slowest recent duration leaves too little margin under 5.
 
 The canonical workflow runs on Linux. Add a macOS or Windows job or matrix entry only for code that runs only there, such as a kqueue backend, a platform API, or `cfg(windows)` path handling, and write a comment beside each such entry that says what it covers, for example `# macOS: the kqueue backend runs only there.` When replacing a repository's `test.yml` with this block, keep those entries and their comments, and, for a macOS entry, the macOS form of `test-result` described after the workflow.
 
@@ -243,7 +243,9 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
         timeout-minutes: 5
       - name: Run tests and require complete source-region coverage
-        timeout-minutes: 10
+        # Coverage instruments every test and takes longer as a project grows, so its slowest run
+        # can leave too little margin under 10 minutes.
+        timeout-minutes: 14
         run: cargo bake --locked test:coverage --all-targets true
 
   minimum-rust:
