@@ -198,11 +198,11 @@ An item a consumer's tests do not reach may still be used: by a consumer that is
 
 Use this `test.yml` for Socketry Rust repositories. It runs formatting, Clippy, documentation tests, and workspace coverage, checks the publishable packages with the declared minimum Rust version, and checks license headers. The coverage task invokes the optional `test:before` hook and requires 100% coverage of measured source regions. Passing `--all-targets true` includes examples and benchmarks in the coverage run. Do not add a separate `cargo bake test` step to this job; the coverage task runs the tests itself.
 
-Filter both `push` and `pull_request` to `main`. Pull request updates then run through `pull_request`, without a duplicate run from the feature-branch push; merging to `main` still runs the workflow after the merge. Run on `merge_group` too, so that the required `test-result` check reports for each merge queue entry rather than leaving the entry waiting until it times out; the trigger does nothing until the main-branch ruleset has a merge queue. Keep `workflow_dispatch` for manual runs.
+Filter both `push` and `pull_request` to `main`. Pull request updates then run through `pull_request`, without a duplicate run from the feature-branch push; merging to `main` still runs the workflow after the merge. Run on `merge_group` too, so that the required `test-result` check reports for each merge queue entry rather than leaving the entry waiting until it times out; the trigger does nothing until the main-branch ruleset has a merge queue. Keep `workflow_dispatch` for manual runs. A workflow with a macOS job also runs on a daily `schedule`, as described after the workflow.
 
 Every step of these workflows has a timeout, so that a step that stalls, such as an install or a download, fails in minutes rather than at its job's timeout, and a re-run handles a transient failure: 5 minutes, or 10 for the coverage run, which takes longer as a project grows. Give each step that a project adds a timeout too: 5 minutes, or 10 where its slowest recent duration leaves too little margin under 5.
 
-The canonical workflow runs on Linux. Add a macOS or Windows job or matrix entry only for code that runs only there, such as a kqueue backend, a platform API, or `cfg(windows)` path handling, and write a comment beside each such entry that says what it covers, for example `# macOS: the kqueue backend runs only there.` When replacing a repository's `test.yml` with this block, keep those entries and their comments.
+The canonical workflow runs on Linux. Add a macOS or Windows job or matrix entry only for code that runs only there, such as a kqueue backend, a platform API, or `cfg(windows)` path handling, and write a comment beside each such entry that says what it covers, for example `# macOS: the kqueue backend runs only there.` When replacing a repository's `test.yml` with this block, keep those entries and their comments, and, for a macOS entry, the macOS form of `test-result` described after the workflow.
 
 ```yaml
 name: Test
@@ -310,12 +310,156 @@ The `license` job runs `license:check` from `bake-license`, which `base-project`
 
 Require `test-result` alongside the publishing workflow's `check` job in the main-branch ruleset. For a matrix or several required test jobs, list every required job in `needs`. The aggregate runs even when a prerequisite fails, and succeeds only when every listed job succeeds, except for a macOS job that GitHub never gave a runner, as described below. Keep experimental or diagnostic jobs outside that required gate.
 
-GitHub sometimes cancels a macOS job without acquiring a runner when its macOS runners are short of capacity. Such a job has no runner and no steps, and its annotation reads "The job was not acquired by Runner of type hosted even after multiple attempts". A workflow with a macOS job copies the `test-result` and `macos-on-main` jobs and the daily `schedule` trigger from [base-scheduler's `test.yml`](https://github.com/base-rs/base-scheduler/blob/main/.github/workflows/test.yml), so that such a job does not block merging:
+GitHub sometimes cancels a macOS job without acquiring a runner when its macOS runners are short of capacity. A workflow with a macOS job replaces the canonical `test-result` with these two jobs, as base-scheduler does, and adds the daily `schedule` trigger, so that such a job does not block merging while anything else still fails, and `main` reports a macOS job that ran and failed. Where the aggregate does not pass at once, every job of the attempt counts, including jobs outside `needs`, such as experimental ones, and skipped jobs.
 
-- When every prerequisite succeeds, `test-result` passes without calling the GitHub API, as above.
-- Otherwise, it reads the run's jobs, with `actions: read` and `checks: read` on that job only. It passes only if every other job that has not succeeded, finished or not, is a macOS job, by its runner labels, that GitHub cancelled without a runner: its `needs` result is `abandoned`, it has no runner and no steps, and it carries that annotation. It also requires that no earlier attempt of the same run has a macOS job that got a runner and did not succeed. It warns for each job it lets pass.
-- Anything else fails as in the aggregate above, including a macOS job that got a runner and then failed, was cancelled or timed out. So does a GitHub API that cannot be read after three attempts.
-- A new run of the same commit, or a new merge queue entry, starts again from its first attempt, so `main` is the backstop. The workflow runs on each push to `main` and daily, and `macos-on-main`, which waits for `test-result`, opens or comments on the issue "macOS fails on main" when a macOS job ran and failed there. It only warns when one never got a runner.
+```yaml
+on:
+  # The canonical triggers, and:
+  # Daily, so that `main` runs the macOS jobs on days without a merge too; see `macos-on-main`.
+  schedule:
+    - cron: "37 5 * * *"
+
+jobs:
+  # The canonical jobs, with the macOS entries in the `test` matrix, and:
+
+  # Every job must succeed, except that a macOS job GitHub cancelled without
+  # ever giving it a runner does not block: macOS runners are sometimes too
+  # scarce to acquire. Such a job reports its matrix as `abandoned`, has no
+  # runner and no steps, and carries GitHub's annotation saying so; a macOS job
+  # that got a runner and then failed, was cancelled or timed out still fails
+  # here, in this attempt or an earlier one of the same run. A new run of the
+  # same commit, or a new merge queue entry, starts again from its first
+  # attempt; `main` runs the macOS jobs after each merge and daily, and
+  # `macos-on-main` reports any that ran and failed.
+  test-result:
+    if: always()
+    # The repository's own required jobs, as in the canonical aggregate.
+    needs: [test, minimum-rust, license]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      # The run's jobs, and their annotations, are read only when a job did not succeed.
+      actions: read
+      checks: read
+    steps:
+      - name: Require successful tests and coverage
+        timeout-minutes: 4
+        env:
+          JOB_RESULTS: ${{ toJSON(needs) }}
+          GH_TOKEN: ${{ github.token }}
+          CHECK_RUN_ID: ${{ job.check_run_id }}
+        run: |
+          set -euo pipefail
+          echo "This job's check run: $CHECK_RUN_ID"
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$JOB_RESULTS"
+          if jq -e 'all(.[]; .result == "success")' <<< "$JOB_RESULTS" > /dev/null; then
+            exit 0
+          fi
+          jq -e 'all(.[]; .result == "success" or .result == "abandoned")' <<< "$JOB_RESULTS" > /dev/null
+          # Reads every page, retrying a failed read; after the last attempt, fails.
+          read_api() {
+            local out
+            for attempt in 1 2 3; do
+              if out=$(gh api --paginate "$1" --jq "$2"); then
+                printf '%s\n' "$out"
+                return 0
+              fi
+              sleep 10
+            done
+            echo "::error::Could not read $1 from the GitHub API." >&2
+            return 1
+          }
+          # Every job of this attempt but this one that has not succeeded, finished or not. A job waiting on this one, such as `macos-on-main`, is not listed yet.
+          failed=$(read_api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+            '.jobs[] | select(.conclusion != "success")' | jq -s --argjson self "${CHECK_RUN_ID:?has no value}" '[.[] | select(.id != $self)]')
+          jq -r '.[] | "\(.name): \(.status) \(.conclusion // ""), runner \(.runner_name // "" | if . == "" then "none" else . end), \(.steps // [] | length) steps"' <<< "$failed"
+          # Something did not succeed, and all of it is macOS jobs that GitHub cancelled without a runner.
+          jq -e 'length > 0 and all(.[];
+            ((.labels // []) | any(ascii_downcase | startswith("macos")))
+            and .status == "completed" and .conclusion == "cancelled"
+            and (.runner_id // 0) == 0 and (.runner_name // "") == ""
+            and (.steps // [] | length) == 0)' <<< "$failed" > /dev/null
+          ids=$(jq -r '.[].id' <<< "$failed")
+          for id in $ids; do
+            messages=$(read_api "repos/$GITHUB_REPOSITORY/check-runs/$id/annotations?per_page=100" '.[].message')
+            if ! grep -qx 'The job was not acquired by Runner of type hosted even after multiple attempts' <<< "$messages"; then
+              echo "Job $id has no annotation saying that it was not acquired by a runner."
+              exit 1
+            fi
+          done
+          # A macOS job that got a runner and did not succeed in an earlier attempt still fails, so that re-running until macOS gets no runner cannot hide it.
+          for ((n = 1; n < GITHUB_RUN_ATTEMPT; n++)); do
+            earlier=$(read_api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$n/jobs?per_page=100" \
+              '.jobs[] | select(((.labels // []) | any(ascii_downcase | startswith("macos"))) and .conclusion != "success"
+                and ((.runner_id // 0) != 0 or (.runner_name // "") != "" or (.steps // [] | length) > 0))
+                | "::error::\(.name) got a runner (\(.runner_name // "none")) in attempt \(.run_attempt) and did not succeed: \(.conclusion // "unfinished")."')
+            if [ -n "$earlier" ]; then
+              echo "$earlier"
+              exit 1
+            fi
+          done
+          jq -r '.[] | "::warning::\(.name) never got a runner, so it does not block; main runs it again."' <<< "$failed"
+
+  # On `main`, an issue records a macOS job that ran and failed; one that never
+  # got a runner only warns, as in `test-result`. Waiting for `test-result`,
+  # whichever way it ends, keeps this job out of the jobs that `test-result`
+  # reads, where its skipping on other events would count as a failure.
+  # `test` is the job that holds the macOS entries; name that job in `needs`
+  # and in `needs.test.result`. The repository needs Issues enabled.
+  macos-on-main:
+    if: always() && (github.event_name == 'push' || github.event_name == 'schedule') && needs.test.result != 'success'
+    needs: [test, test-result]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # One report at a time, so that two failing runs do not both open the issue, and every waiting report kept in order rather than replaced by the newest.
+    concurrency:
+      group: ${{ github.workflow }}-macos-on-main
+      queue: max
+    permissions:
+      actions: read
+      issues: write
+    steps:
+      - name: Report macOS jobs that ran and failed
+        timeout-minutes: 4
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          read_api() {
+            local out
+            for attempt in 1 2 3; do
+              if out=$(gh api --paginate "$1" --jq "$2"); then
+                printf '%s\n' "$out"
+                return 0
+              fi
+              sleep 10
+            done
+            echo "::error::Could not read $1 from the GitHub API." >&2
+            return 1
+          }
+          macos=$(read_api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+            '.jobs[] | select(((.labels // []) | any(ascii_downcase | startswith("macos"))) and .conclusion != "success")' | jq -s .)
+          # A job ran if it got a runner or has steps.
+          ran='def ran: (.runner_id // 0) != 0 or (.runner_name // "") != "" or (.steps // [] | length) > 0;'
+          jq -r "$ran"' .[] | select(ran | not) | "::warning::\(.name) never got a runner."' <<< "$macos"
+          failed=$(jq -r "$ran"' .[] | select(ran) | "- `\(.name)`: \(.conclusion)"' <<< "$macos")
+          if [ -z "$failed" ]; then
+            exit 0
+          fi
+          body=$(printf 'macOS jobs ran and failed on `main` at %s, in %s:\n\n%s\n' "$GITHUB_SHA" "$RUN_URL" "$failed")
+          issue=$(read_api "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" \
+            '.[] | select(.pull_request == null and .title == "macOS fails on main") | .number' | sed -n 1p)
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "macOS fails on main" --body "$body"
+          fi
+          echo "::error::macOS jobs ran and failed on main; see the issue \"macOS fails on main\"."
+          exit 1
+```
+
+The earlier-attempt check covers only re-runs of the same run: a new push, a re-queued merge queue entry or a new run of the same commit does not see an earlier run's macOS failure, so a real macOS failure can still merge if macOS then gets no runner; the runs on `main` catch it.
 
 A workflow without a macOS job keeps the canonical aggregate.
 
