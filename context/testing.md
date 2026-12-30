@@ -310,7 +310,7 @@ The `license` job runs `license:check` from `bake-license`, which `base-project`
 
 Require `test-result` alongside the publishing workflow's `check` job in the main-branch ruleset. For a matrix or several required test jobs, list every required job in `needs`. The aggregate runs even when a prerequisite fails, and succeeds only when every listed job succeeds, except for a macOS job that GitHub never gave a runner, as described below. Keep experimental or diagnostic jobs outside that required gate.
 
-GitHub sometimes cancels a macOS job without acquiring a runner when its macOS runners are short of capacity. A workflow with a macOS job replaces the canonical `test-result` with these two jobs, as base-scheduler does, and adds the daily `schedule` trigger, so that such a job does not block merging while anything else still fails, and `main` reports a macOS job that ran and failed. Where the aggregate does not pass at once, every job of the attempt counts, including jobs outside `needs`, such as experimental ones, and skipped jobs.
+GitHub sometimes cancels a macOS job without acquiring a runner when its macOS runners are short of capacity. A workflow with a macOS job replaces the canonical `test-result` with these two jobs, as base-scheduler does, and adds the daily `schedule` trigger, so that such a job does not block merging while anything else still fails, and `main` reports a macOS job that ran and failed. Where the aggregate does not pass at once, any job of the attempt that has not succeeded fails it, unless it is a macOS job that never got a runner, including jobs outside `needs`, such as experimental ones, and skipped jobs.
 
 ```yaml
 on:
@@ -320,7 +320,7 @@ on:
     - cron: "37 5 * * *"
 
 jobs:
-  # The canonical jobs, with the macOS entries in the `test` matrix, and:
+  # The canonical jobs, with the macOS entries in the `test` matrix, which sets `fail-fast: false`, and:
 
   # Every job must succeed, except that a macOS job GitHub cancelled without
   # ever giving it a runner does not block: macOS runners are sometimes too
